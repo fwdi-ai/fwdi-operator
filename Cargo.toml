@@ -1,0 +1,23 @@
+[package]
+name = "fwdi-deployments-operator"
+version = "1.0.0-alpha.1"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+description = "Official Kubernetes Operator for Forward Intelligence ModelDeployments (forward.fwdi.ai/v1alpha1)"
+repository = "https://github.com/fwdi-ai/fwdi-operator"
+homepage = "https://www.forwardintelligence.ai/docs"
+
+[dependencies]
+fwdi-client = { git = "https://github.com/fwdi-ai/fwdi-rs.git", rev = "66172b4", package = "fwdi-client" }
+futures = "0.3"
+k8s-openapi = { version = "0.24", features = ["v1_32"] }
+kube = { version = "0.99", default-features = false, features = ["client", "derive", "runtime", "rustls-tls"] }
+schemars = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde_yaml = "0.9"
+thiserror = "2.0"
+tokio = { version = "1.44", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }

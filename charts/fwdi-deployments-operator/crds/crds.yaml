@@ -1,0 +1,274 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: forwardconnections.forward.fwdi.ai
+spec:
+  group: forward.fwdi.ai
+  names:
+    categories: []
+    kind: ForwardConnection
+    plural: forwardconnections
+    shortNames:
+    - fwconn
+    singular: forwardconnection
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns: []
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: Auto-generated derived type for ForwardConnectionSpec via `CustomResource`
+        properties:
+          spec:
+            properties:
+              authMode:
+                description: Authentication mode (defaults to keyless projected Kubernetes OIDC token).
+                enum:
+                - keylessKubernetesOidc
+                - clientSecretRef
+                type: string
+              authUrl:
+                default: https://auth.fwdi.ai
+                description: Forward Auth / OAuth 2.1 token exchange URL (`https://auth.fwdi.ai`).
+                type: string
+              clientId:
+                description: Forward Service Account ID (`svc_*`).
+                type: string
+              clientSecretRef:
+                description: Same-namespace Kubernetes Secret reference when `authMode == clientSecretRef`.
+                nullable: true
+                properties:
+                  key:
+                    default: client_secret
+                    description: Key inside the Secret storing the `fwsa_*` client secret.
+                    type: string
+                  name:
+                    description: Name of a Kubernetes Secret in the SAME namespace as this ForwardConnection.
+                    type: string
+                required:
+                - name
+                type: object
+              gridUrl:
+                default: https://bff.fwdi.ai
+                description: Forward Control Plane base URL (`https://bff.fwdi.ai` or `https://bff.test.fwdi.ai`).
+                type: string
+              orgId:
+                description: Optional Forward organization ID (`org_*`).
+                nullable: true
+                type: string
+              projectedTokenPath:
+                default: /var/run/secrets/fwdi.ai/serviceaccount/token
+                description: Projected Kubernetes ServiceAccount JWT path when `authMode == keylessKubernetesOidc`.
+                type: string
+              scopes:
+                default: []
+                description: Optional scopes requested during token exchange (attenuated subset of SA scopes).
+                items:
+                  type: string
+                type: array
+            required:
+            - authMode
+            - clientId
+            type: object
+          status:
+            nullable: true
+            properties:
+              conditions:
+                default: []
+                items:
+                  properties:
+                    lastTransitionTime:
+                      nullable: true
+                      type: string
+                    message:
+                      type: string
+                    reason:
+                      type: string
+                    status:
+                      type: string
+                    type:
+                      type: string
+                  required:
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+              lastAuthenticatedAt:
+                nullable: true
+                type: string
+              ready:
+                default: false
+                type: boolean
+            type: object
+        required:
+        - spec
+        title: ForwardConnection
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}
+
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: modeldeployments.forward.fwdi.ai
+spec:
+  group: forward.fwdi.ai
+  names:
+    categories: []
+    kind: ModelDeployment
+    plural: modeldeployments
+    shortNames:
+    - fwdep
+    singular: modeldeployment
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.modelId
+      name: Model
+      type: string
+    - jsonPath: .spec.tier
+      name: Tier
+      type: string
+    - jsonPath: .status.observedState
+      name: State
+      type: string
+    - jsonPath: .status.deploymentId
+      name: DeploymentID
+      type: string
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: Auto-generated derived type for ModelDeploymentSpec via `CustomResource`
+        properties:
+          spec:
+            properties:
+              clusterId:
+                description: Optional dedicated cluster ID.
+                nullable: true
+                type: string
+              connectionRef:
+                description: Name of a `ForwardConnection` in the SAME namespace.
+                type: string
+              deletionPolicy:
+                default: Retain
+                description: Behavior when the Kubernetes `ModelDeployment` object is deleted (defaults to `Retain`).
+                enum:
+                - Retain
+                - Delete
+                type: string
+              gpuCount:
+                default: 1
+                description: Number of GPUs per replica.
+                format: uint32
+                minimum: 0.0
+                type: integer
+              labels:
+                additionalProperties:
+                  type: string
+                default: {}
+                description: User-supplied key=value labels synced to Forward Intelligence.
+                type: object
+              maxModelLen:
+                description: Optional maximum context length.
+                format: uint32
+                minimum: 0.0
+                nullable: true
+                type: integer
+              maxReplicas:
+                description: Maximum replicas.
+                format: uint32
+                minimum: 0.0
+                nullable: true
+                type: integer
+              minReplicas:
+                description: Minimum replicas.
+                format: uint32
+                minimum: 0.0
+                nullable: true
+                type: integer
+              modelId:
+                description: Forward catalog model ID (e.g. `open/qwen3.8-flash`).
+                type: string
+              name:
+                description: Human-readable Forward deployment name.
+                type: string
+              paused:
+                default: false
+                description: When true, reconciliation pauses without mutating the remote deployment.
+                type: boolean
+              tensorParallelSize:
+                default: 1
+                description: Tensor-parallel degree.
+                format: uint32
+                minimum: 0.0
+                type: integer
+              tier:
+                default: serverless
+                description: Serving tier (`serverless`, `dedicated`, `private`).
+                type: string
+            required:
+            - connectionRef
+            - modelId
+            - name
+            type: object
+          status:
+            nullable: true
+            properties:
+              conditions:
+                default: []
+                items:
+                  properties:
+                    lastTransitionTime:
+                      nullable: true
+                      type: string
+                    message:
+                      type: string
+                    reason:
+                      type: string
+                    status:
+                      type: string
+                    type:
+                      type: string
+                  required:
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+              deploymentId:
+                nullable: true
+                type: string
+              desiredGeneration:
+                format: int64
+                nullable: true
+                type: integer
+              etag:
+                nullable: true
+                type: string
+              externalId:
+                nullable: true
+                type: string
+              observedGeneration:
+                format: int64
+                nullable: true
+                type: integer
+              observedState:
+                nullable: true
+                type: string
+            type: object
+        required:
+        - spec
+        title: ModelDeployment
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}
+

@@ -1,0 +1,30 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ .Release.Name }}-operator
+rules:
+  - apiGroups: ["forward.fwdi.ai"]
+    resources: ["modeldeployments", "forwardconnections"]
+    verbs: ["get", "list", "watch", "patch", "update"]
+  - apiGroups: ["forward.fwdi.ai"]
+    resources: ["modeldeployments/status", "forwardconnections/status"]
+    verbs: ["get", "patch", "update"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ .Release.Name }}-operator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ .Release.Name }}-operator
+subjects:
+  - kind: ServiceAccount
+    name: {{ default .Release.Name .Values.serviceAccount.name }}
+    namespace: {{ .Release.Namespace }}
