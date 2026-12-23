@@ -2,23 +2,46 @@
 
 Official Rust (`kube`) Kubernetes Operator for declarative GitOps management of **Forward Intelligence** model deployments (`forward.fwdi.ai/v1alpha1`).
 
+Version **0.1.0** targets Forward Public API **v1** (`1.0.0-alpha.1` conformance contract).
+
 ## Custom Resources
 
 - **`ForwardConnection`** (`namespaced`): binds a namespace to a scoped Forward Service Account (`svc_*`) using keyless projected Kubernetes OIDC tokens (recommended) or a same-namespace Kubernetes Secret.
 - **`ModelDeployment`** (`namespaced`): reconciles desired deployment spec (`modelId`, `tier`, `gpuCount`, `tensorParallelSize`, `labels`, `deletionPolicy`) against `https://bff.fwdi.ai/v1/deployments` using deterministic `externalId`, 24h `Idempotency-Key`, and `ETag` / `If-Match` optimistic concurrency. Default `deletionPolicy` is **`Retain`**.
 
-## Install with Helm
+## Install Signed OCI Helm Chart
 
 ```bash
-helm upgrade --install fwdi-operator ./charts/fwdi-deployments-operator \
+# 1. Verify chart signature with Sigstore Cosign
+cosign verify \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity-regexp '^https://github\.com/fwdi-ai/fwdi-operator/\.github/workflows/release\.yml@refs/tags/v' \
+  ghcr.io/fwdi-ai/charts/fwdi-deployments-operator:0.1.0
+
+# 2. Install into fwdi-system (digest-pinned distroless non-root image)
+helm upgrade --install fwdi-operator \
+  oci://ghcr.io/fwdi-ai/charts/fwdi-deployments-operator --version 0.1.0 \
   --namespace fwdi-system --create-namespace
 ```
 
-## Print CRDs / Verify Locally
+For restricted clusters or **Forward Dedicated Clusters** (zero cluster-scoped RBAC), install with `rbac.namespacedOnly=true`:
+
+```bash
+helm upgrade --install fwdi-operator \
+  oci://ghcr.io/fwdi-ai/charts/fwdi-deployments-operator --version 0.1.0 \
+  --namespace my-workloads --create-namespace --skip-crds \
+  --set rbac.namespacedOnly=true \
+  --set watchNamespace=my-workloads
+```
+
+See [docs/OPERATIONS.md](docs/OPERATIONS.md) for Cosign image verification, private registries, HTTP/HTTPS proxies, custom CA bundles, Prometheus alerting rules, and the Forward Dedicated Cluster deployment decision.
+
+## Verify Locally
 
 ```bash
 cargo run -- --print-crds
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
-cargo test
+cargo test --locked
+bash scripts/scan-chart-leaks.sh
 ```

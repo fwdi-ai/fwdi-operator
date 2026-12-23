@@ -3,7 +3,12 @@ name: fwdi-deployments-operator
 description: Official Kubernetes Operator for Forward Intelligence ModelDeployments (forward.fwdi.ai/v1alpha1)
 type: application
 version: 0.1.0
-appVersion: "1.0.0-alpha.1"
+appVersion: "0.1.0"
 home: https://www.forwardintelligence.ai/docs
 sources:
   - https://github.com/fwdi-ai/fwdi-operator
+maintainers:
+  - name: Forward Intelligence
+    url: https://www.forwardintelligence.ai
+annotations:
+  artifacthub.io/license: Apache-2.0
