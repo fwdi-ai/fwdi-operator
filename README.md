@@ -2,7 +2,7 @@
 
 Official Rust (`kube`) Kubernetes Operator for declarative GitOps management of **Forward Intelligence** model deployments (`forward.fwdi.ai/v1alpha1`).
 
-Version **0.1.0** targets Forward Public API **v1** (`1.0.0-alpha.1` conformance contract).
+Version **0.1.1** targets Forward Public API **v1** (`1.0.0-alpha.1` conformance contract).
 
 ## Custom Resources
 
@@ -16,11 +16,11 @@ Version **0.1.0** targets Forward Public API **v1** (`1.0.0-alpha.1` conformance
 cosign verify \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   --certificate-identity-regexp '^https://github\.com/fwdi-ai/fwdi-operator/\.github/workflows/release\.yml@refs/tags/v' \
-  ghcr.io/fwdi-ai/charts/fwdi-deployments-operator:0.1.0
+  ghcr.io/fwdi-ai/charts/fwdi-deployments-operator:0.1.1
 
 # 2. Install into fwdi-system (digest-pinned distroless non-root image)
 helm upgrade --install fwdi-operator \
-  oci://ghcr.io/fwdi-ai/charts/fwdi-deployments-operator --version 0.1.0 \
+  oci://ghcr.io/fwdi-ai/charts/fwdi-deployments-operator --version 0.1.1 \
   --namespace fwdi-system --create-namespace
 ```
 
@@ -28,7 +28,7 @@ For restricted clusters or **Forward Dedicated Clusters** (zero cluster-scoped R
 
 ```bash
 helm upgrade --install fwdi-operator \
-  oci://ghcr.io/fwdi-ai/charts/fwdi-deployments-operator --version 0.1.0 \
+  oci://ghcr.io/fwdi-ai/charts/fwdi-deployments-operator --version 0.1.1 \
   --namespace my-workloads --create-namespace --skip-crds \
   --set rbac.namespacedOnly=true \
   --set watchNamespace=my-workloads
