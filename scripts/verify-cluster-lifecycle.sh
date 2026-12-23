@@ -69,6 +69,7 @@ kind: ModelDeployment
 metadata:
   name: proof-model
 spec:
+  name: proof-model
   connectionRef: proof-conn
   modelId: open/qwen3.8-flash
   tier: serverless
