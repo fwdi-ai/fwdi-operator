@@ -2,17 +2,40 @@ replicaCount: 1
 
 image:
   repository: ghcr.io/fwdi-ai/fwdi-deployments-operator
-  tag: "1.0.0-alpha.1"
+  tag: "0.1.0"
+  # Immutable SHA-256 digest (e.g. "sha256:..."). Populated automatically by release.yml;
+  # when set, the deployment pulls `repository@digest` instead of `repository:tag`.
+  digest: ""
   pullPolicy: IfNotPresent
+
+# Private registry image pull secrets (names of existing Secrets in the release namespace).
+imagePullSecrets: []
 
 serviceAccount:
   create: true
   name: ""
   annotations: {}
 
+rbac:
+  # Set to true on restricted clusters or Forward dedicated clusters to bind a namespace-scoped
+  # Role instead of a ClusterRole. Requires `watchNamespace` (defaults to `.Release.Namespace`).
+  namespacedOnly: false
+
 clusterUid: "k8s-default"
 watchNamespace: ""
 authAudience: "https://auth.fwdi.ai"
+
+# Outbound corporate HTTP/HTTPS proxy configuration.
+proxy:
+  httpProxy: ""
+  httpsProxy: ""
+  noProxy: "kubernetes.default.svc,.cluster.local,localhost,127.0.0.1"
+
+# Optional custom Certificate Authority bundle ConfigMap in the release namespace.
+# Mounted read-only at /etc/ssl/certs/fwdi-custom-ca.crt and exported as SSL_CERT_FILE.
+customCa:
+  configMapName: ""
+  key: "ca.crt"
 
 resources:
   limits:
@@ -25,7 +48,10 @@ resources:
 podSecurityContext:
   runAsNonRoot: true
   runAsUser: 65532
+  runAsGroup: 65532
   fsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
 
 securityContext:
   allowPrivilegeEscalation: false
@@ -36,3 +62,9 @@ securityContext:
 
 service:
   port: 8081
+
+serviceMonitor:
+  enabled: false
+  interval: 30s
+  scrapeTimeout: 10s
+  labels: {}

@@ -1,3 +1,7 @@
+{{- $effectiveWatchNs := .Values.watchNamespace -}}
+{{- if and .Values.rbac.namespacedOnly (empty $effectiveWatchNs) -}}
+  {{- $effectiveWatchNs = .Release.Namespace -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -6,6 +10,7 @@ metadata:
   labels:
     app.kubernetes.io/name: fwdi-deployments-operator
     app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 spec:
   replicas: {{ .Values.replicaCount }}
   selector:
@@ -19,11 +24,19 @@ spec:
         app.kubernetes.io/instance: {{ .Release.Name }}
     spec:
       serviceAccountName: {{ default .Release.Name .Values.serviceAccount.name }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
       containers:
         - name: operator
+          {{- if .Values.image.digest }}
+          image: "{{ .Values.image.repository }}@{{ .Values.image.digest }}"
+          {{- else }}
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          {{- end }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}
@@ -31,9 +44,25 @@ spec:
             - name: FWDI_CLUSTER_UID
               value: {{ .Values.clusterUid | quote }}
             - name: FWDI_WATCH_NAMESPACE
-              value: {{ .Values.watchNamespace | quote }}
+              value: {{ $effectiveWatchNs | quote }}
             - name: FWDI_OPERATOR_BIND
               value: "0.0.0.0:{{ .Values.service.port }}"
+            {{- if .Values.proxy.httpProxy }}
+            - name: HTTP_PROXY
+              value: {{ .Values.proxy.httpProxy | quote }}
+            {{- end }}
+            {{- if .Values.proxy.httpsProxy }}
+            - name: HTTPS_PROXY
+              value: {{ .Values.proxy.httpsProxy | quote }}
+            {{- end }}
+            {{- if and (or .Values.proxy.httpProxy .Values.proxy.httpsProxy) .Values.proxy.noProxy }}
+            - name: NO_PROXY
+              value: {{ .Values.proxy.noProxy | quote }}
+            {{- end }}
+            {{- if .Values.customCa.configMapName }}
+            - name: SSL_CERT_FILE
+              value: "/etc/ssl/certs/fwdi-custom-ca.crt"
+            {{- end }}
           ports:
             - name: http-metrics
               containerPort: {{ .Values.service.port }}
@@ -41,14 +70,24 @@ spec:
             httpGet:
               path: /healthz
               port: http-metrics
+            initialDelaySeconds: 5
+            periodSeconds: 15
           readinessProbe:
             httpGet:
               path: /readyz
               port: http-metrics
+            initialDelaySeconds: 3
+            periodSeconds: 10
           volumeMounts:
             - name: fwdi-oidc-token
               mountPath: /var/run/secrets/fwdi.ai/serviceaccount
               readOnly: true
+            {{- if .Values.customCa.configMapName }}
+            - name: fwdi-custom-ca
+              mountPath: /etc/ssl/certs/fwdi-custom-ca.crt
+              subPath: {{ .Values.customCa.key | quote }}
+              readOnly: true
+            {{- end }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
       volumes:
@@ -59,3 +98,9 @@ spec:
                   audience: {{ .Values.authAudience | quote }}
                   expirationSeconds: 3600
                   path: token
+        {{- if .Values.customCa.configMapName }}
+        - name: fwdi-custom-ca
+          configMap:
+            name: {{ .Values.customCa.configMapName | quote }}
+            defaultMode: 0444
+        {{- end }}

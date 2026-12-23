@@ -1,20 +1,39 @@
+{{- $rbacRules := list
+  (dict "apiGroups" (list "forward.fwdi.ai") "resources" (list "modeldeployments" "forwardconnections") "verbs" (list "get" "list" "watch" "patch" "update"))
+  (dict "apiGroups" (list "forward.fwdi.ai") "resources" (list "modeldeployments/status" "forwardconnections/status") "verbs" (list "get" "patch" "update"))
+  (dict "apiGroups" (list "") "resources" (list "secrets") "verbs" (list "get"))
+  (dict "apiGroups" (list "") "resources" (list "events") "verbs" (list "create" "patch"))
+-}}
+{{- if .Values.rbac.namespacedOnly }}
+{{- $targetNs := default .Release.Namespace .Values.watchNamespace }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ .Release.Name }}-operator
+  namespace: {{ $targetNs }}
+rules:
+  {{- toYaml $rbacRules | nindent 2 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ .Release.Name }}-operator
+  namespace: {{ $targetNs }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ .Release.Name }}-operator
+subjects:
+  - kind: ServiceAccount
+    name: {{ default .Release.Name .Values.serviceAccount.name }}
+    namespace: {{ .Release.Namespace }}
+{{- else }}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
   name: {{ .Release.Name }}-operator
 rules:
-  - apiGroups: ["forward.fwdi.ai"]
-    resources: ["modeldeployments", "forwardconnections"]
-    verbs: ["get", "list", "watch", "patch", "update"]
-  - apiGroups: ["forward.fwdi.ai"]
-    resources: ["modeldeployments/status", "forwardconnections/status"]
-    verbs: ["get", "patch", "update"]
-  - apiGroups: [""]
-    resources: ["secrets"]
-    verbs: ["get"]
-  - apiGroups: [""]
-    resources: ["events"]
-    verbs: ["create", "patch"]
+  {{- toYaml $rbacRules | nindent 2 }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -28,3 +47,4 @@ subjects:
   - kind: ServiceAccount
     name: {{ default .Release.Name .Values.serviceAccount.name }}
     namespace: {{ .Release.Namespace }}
+{{- end }}
