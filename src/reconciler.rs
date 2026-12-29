@@ -205,6 +205,8 @@ pub async fn reconcile_model_deployment(
                 external_id: Some(external_id.clone()),
                 labels: target_labels,
                 cluster_id: spec.cluster_id.clone(),
+                placement: None,
+                objective: None,
             };
             let idem_key = format!("op-create-{external_id}");
             match client.create_deployment(&create_req, Some(idem_key)).await {
