@@ -356,7 +356,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -503,7 +503,7 @@ dependencies = [
 [[package]]
 name = "fwdi-client"
 version = "0.2.3"
-source = "git+https://github.com/fwdi-ai/fwdi-rs.git?rev=dfac6e575094b7c9d1073ed791e2bdc5f79d63d8#dfac6e575094b7c9d1073ed791e2bdc5f79d63d8"
+source = "git+https://github.com/fwdi-ai/fwdi-rs.git?rev=fdb045641e4ebccb76c25cd44d028645f314b9be#fdb045641e4ebccb76c25cd44d028645f314b9be"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.2.17",
@@ -1193,7 +1193,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -1440,7 +1440,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
