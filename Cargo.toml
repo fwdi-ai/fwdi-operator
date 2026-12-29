@@ -2,7 +2,7 @@
 name = "fwdi-deployments-operator"
 version = "1.0.0-alpha.1"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.100"
 license = "Apache-2.0"
 description = "Official Kubernetes Operator for Forward Intelligence ModelDeployments (forward.fwdi.ai/v1alpha1)"
 repository = "https://github.com/fwdi-ai/fwdi-operator"
