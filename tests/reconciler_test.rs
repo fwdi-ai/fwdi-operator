@@ -29,6 +29,13 @@ fn crds_serialize_valid_kubernetes_v1_schemas() {
     assert!(yaml.contains("cmekKeyUri"));
 }
 
+#[tokio::test]
+async fn kube_client_constructs_rustls_transport_without_provider_ambiguity() {
+    let config = kube::Config::new("https://127.0.0.1:6443".parse().unwrap());
+    let _client = kube::Client::try_from(config)
+        .expect("kube::Client must initialize rustls with a single unambiguous CryptoProvider");
+}
+
 #[test]
 fn helm_chart_crds_yaml_matches_generated_crds_with_keep_policy() {
     let chart_yaml = include_str!("../charts/fwdi-deployments-operator/crds/crds.yaml");
