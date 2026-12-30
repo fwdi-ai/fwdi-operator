@@ -8,7 +8,6 @@ metadata:
 spec:
   group: forward.fwdi.ai
   names:
-    categories: []
     kind: ForwardConnection
     plural: forwardconnections
     shortNames:
@@ -16,8 +15,7 @@ spec:
     singular: forwardconnection
   scope: Namespaced
   versions:
-  - additionalPrinterColumns: []
-    name: v1alpha1
+  - name: v1alpha1
     schema:
       openAPIV3Schema:
         description: Auto-generated derived type for ForwardConnectionSpec via `CustomResource`
@@ -124,7 +122,6 @@ metadata:
 spec:
   group: forward.fwdi.ai
   names:
-    categories: []
     kind: ModelDeployment
     plural: modeldeployments
     shortNames:
