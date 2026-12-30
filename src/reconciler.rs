@@ -1,6 +1,8 @@
 use crate::crd::{
     Condition, DeletionPolicy, MANAGED_BY_LABEL_KEY, MANAGED_BY_LABEL_VAL, ModelDeploymentSpec,
-    ModelDeploymentStatus,
+    ModelDeploymentStatus, ModelStorageSpec, STORAGE_CMEK_KEY_URI_LABEL_KEY,
+    STORAGE_KV_OFFLOAD_TIER_LABEL_KEY, STORAGE_LORA_ADAPTER_REF_LABEL_KEY,
+    STORAGE_WEIGHT_CACHE_TIER_LABEL_KEY,
 };
 use fwdi_client::{
     ClientError, CreateDeploymentRequest, DeploymentRecord, ForwardClient, UpdateDeploymentRequest,
@@ -13,11 +15,45 @@ pub fn build_external_id(cluster_uid: &str, namespace: &str, name: &str) -> Stri
     format!("k8s:{cluster_uid}:{namespace}:{name}")
 }
 
-/// Effective remote label set merging user labels with operator ownership metadata.
+/// Validate declarative storage fields before reconciling against the remote Forward API.
+pub fn validate_storage_spec(storage: &ModelStorageSpec) -> Result<(), String> {
+    if let Some(lora_ref) = storage.lora_adapter_ref.as_deref() {
+        if lora_ref.trim().is_empty() {
+            return Err("spec.storage.loraAdapterRef must not be empty or whitespace".to_string());
+        }
+        if lora_ref
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(
+                "spec.storage.loraAdapterRef must not contain whitespace or control characters"
+                    .to_string(),
+            );
+        }
+    }
+    if let Some(cmek_uri) = storage.cmek_key_uri.as_deref() {
+        if cmek_uri.trim().is_empty() {
+            return Err("spec.storage.cmekKeyUri must not be empty or whitespace".to_string());
+        }
+        if cmek_uri
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(
+                "spec.storage.cmekKeyUri must not contain whitespace or control characters"
+                    .to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Effective remote label set merging user labels with operator ownership and declarative storage metadata.
 pub fn effective_labels(
     user_labels: &BTreeMap<String, String>,
     namespace: &str,
     name: &str,
+    storage: Option<&ModelStorageSpec>,
 ) -> BTreeMap<String, String> {
     let mut out = user_labels.clone();
     out.insert(
@@ -26,6 +62,34 @@ pub fn effective_labels(
     );
     out.insert("k8s-namespace".to_string(), namespace.to_string());
     out.insert("k8s-name".to_string(), name.to_string());
+
+    if let Some(storage) = storage {
+        out.insert(
+            STORAGE_WEIGHT_CACHE_TIER_LABEL_KEY.to_string(),
+            storage.weight_cache_tier.as_str().to_string(),
+        );
+        out.insert(
+            STORAGE_KV_OFFLOAD_TIER_LABEL_KEY.to_string(),
+            storage.kv_offload_tier.as_str().to_string(),
+        );
+        if let Some(lora_ref) = storage.lora_adapter_ref.as_deref() {
+            out.insert(
+                STORAGE_LORA_ADAPTER_REF_LABEL_KEY.to_string(),
+                lora_ref.to_string(),
+            );
+        } else {
+            out.remove(STORAGE_LORA_ADAPTER_REF_LABEL_KEY);
+        }
+        if let Some(cmek_uri) = storage.cmek_key_uri.as_deref() {
+            out.insert(
+                STORAGE_CMEK_KEY_URI_LABEL_KEY.to_string(),
+                cmek_uri.to_string(),
+            );
+        } else {
+            out.remove(STORAGE_CMEK_KEY_URI_LABEL_KEY);
+        }
+    }
+
     out
 }
 
@@ -178,7 +242,25 @@ pub async fn reconcile_model_deployment(
         };
     }
 
-    let target_labels = effective_labels(&spec.labels, namespace, cr_name);
+    if let Some(storage) = spec.storage.as_ref()
+        && let Err(msg) = validate_storage_spec(storage)
+    {
+        let mut status = prior_status.cloned().unwrap_or_default();
+        status.external_id = Some(external_id);
+        status.conditions = vec![Condition {
+            r#type: "Degraded".to_string(),
+            status: "True".to_string(),
+            reason: "InvalidStorageSpec".to_string(),
+            message: msg,
+            last_transition_time: None,
+        }];
+        return ReconcileOutcome::Degraded {
+            status,
+            requeue_after: Duration::from_secs(60),
+        };
+    }
+
+    let target_labels = effective_labels(&spec.labels, namespace, cr_name, spec.storage.as_ref());
 
     // 1. Discover existing deployment by externalId (idempotent across controller restarts).
     let existing = match client
@@ -308,5 +390,123 @@ fn degraded_outcome(
     ReconcileOutcome::Degraded {
         status,
         requeue_after: requeue,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crd::{KvOffloadTier, WeightCacheTier};
+
+    #[test]
+    fn effective_labels_without_storage_has_zero_storage_labels() {
+        let user = BTreeMap::from([("env".to_string(), "prod".to_string())]);
+        let labels = effective_labels(&user, "ml", "qwen", None);
+
+        assert_eq!(
+            labels,
+            BTreeMap::from([
+                ("env".to_string(), "prod".to_string()),
+                ("k8s-name".to_string(), "qwen".to_string()),
+                ("k8s-namespace".to_string(), "ml".to_string()),
+                (
+                    MANAGED_BY_LABEL_KEY.to_string(),
+                    MANAGED_BY_LABEL_VAL.to_string(),
+                ),
+            ])
+        );
+        assert!(labels.keys().all(|k| !k.starts_with("fwdi.ai/")));
+    }
+
+    #[test]
+    fn effective_labels_with_storage_emits_canonical_vendor_neutral_labels() {
+        let user = BTreeMap::from([
+            ("env".to_string(), "prod".to_string()),
+            (
+                STORAGE_WEIGHT_CACHE_TIER_LABEL_KEY.to_string(),
+                "stale".to_string(),
+            ),
+            (
+                STORAGE_LORA_ADAPTER_REF_LABEL_KEY.to_string(),
+                "stale/adapter".to_string(),
+            ),
+        ]);
+
+        let default_storage = ModelStorageSpec::default();
+        let default_labels = effective_labels(&user, "ml", "qwen", Some(&default_storage));
+        assert_eq!(
+            default_labels
+                .get(STORAGE_WEIGHT_CACHE_TIER_LABEL_KEY)
+                .map(String::as_str),
+            Some("auto")
+        );
+        assert_eq!(
+            default_labels
+                .get(STORAGE_KV_OFFLOAD_TIER_LABEL_KEY)
+                .map(String::as_str),
+            Some("auto")
+        );
+        assert!(!default_labels.contains_key(STORAGE_LORA_ADAPTER_REF_LABEL_KEY));
+        assert!(!default_labels.contains_key(STORAGE_CMEK_KEY_URI_LABEL_KEY));
+
+        let full_storage = ModelStorageSpec {
+            weight_cache_tier: WeightCacheTier::Performance,
+            kv_offload_tier: KvOffloadTier::Extreme,
+            lora_adapter_ref: Some("org/lora-v2".to_string()),
+            cmek_key_uri: Some("kms://keys/team-a".to_string()),
+        };
+        let full_labels = effective_labels(&user, "ml", "qwen", Some(&full_storage));
+        assert_eq!(
+            full_labels
+                .get(STORAGE_WEIGHT_CACHE_TIER_LABEL_KEY)
+                .map(String::as_str),
+            Some("performance")
+        );
+        assert_eq!(
+            full_labels
+                .get(STORAGE_KV_OFFLOAD_TIER_LABEL_KEY)
+                .map(String::as_str),
+            Some("extreme")
+        );
+        assert_eq!(
+            full_labels
+                .get(STORAGE_LORA_ADAPTER_REF_LABEL_KEY)
+                .map(String::as_str),
+            Some("org/lora-v2")
+        );
+        assert_eq!(
+            full_labels
+                .get(STORAGE_CMEK_KEY_URI_LABEL_KEY)
+                .map(String::as_str),
+            Some("kms://keys/team-a")
+        );
+    }
+
+    #[test]
+    fn validate_storage_spec_accepts_valid_and_rejects_empty_or_whitespace() {
+        assert!(validate_storage_spec(&ModelStorageSpec::default()).is_ok());
+        assert!(
+            validate_storage_spec(&ModelStorageSpec {
+                weight_cache_tier: WeightCacheTier::Extreme,
+                kv_offload_tier: KvOffloadTier::None,
+                lora_adapter_ref: Some("org/lora-adapter-v1".to_string()),
+                cmek_key_uri: Some("kms://keys/prod-model-key".to_string()),
+            })
+            .is_ok()
+        );
+
+        for invalid in ["", "   ", "\t\n", "org/adapter v1", "org/adapter\n"] {
+            let bad_lora = ModelStorageSpec {
+                lora_adapter_ref: Some(invalid.to_string()),
+                ..Default::default()
+            };
+            assert!(validate_storage_spec(&bad_lora).is_err());
+
+            let bad_cmek = ModelStorageSpec {
+                cmek_key_uri: Some(invalid.to_string()),
+                ..Default::default()
+            };
+            assert!(validate_storage_spec(&bad_cmek).is_err());
+        }
     }
 }
