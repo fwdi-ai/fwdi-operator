@@ -4,11 +4,11 @@ description: Official Kubernetes Operator for Forward Intelligence ModelDeployme
 type: application
 version: 0.1.2
 appVersion: "0.1.2"
-home: https://www.forwardintelligence.ai/docs
+home: https://fwdi.ai/docs
 sources:
   - https://github.com/fwdi-ai/fwdi-operator
 maintainers:
   - name: Forward Intelligence
-    url: https://www.forwardintelligence.ai
+    url: https://fwdi.ai
 annotations:
   artifacthub.io/license: Apache-2.0
