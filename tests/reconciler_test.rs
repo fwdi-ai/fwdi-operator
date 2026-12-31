@@ -1,10 +1,17 @@
 use fwdi_client::{AuthMode, ForwardClient, ForwardClientConfig};
 use fwdi_deployments_operator::crd::{
-    DeletionPolicy, ForwardConnection, KvOffloadTier, ModelDeployment, ModelDeploymentSpec,
-    ModelStorageSpec, RESERVED_STORAGE_LABEL_KEYS, STORAGE_CMEK_KEY_URI_LABEL_KEY,
-    STORAGE_KV_OFFLOAD_TIER_LABEL_KEY, STORAGE_LORA_ADAPTER_REF_LABEL_KEY,
-    STORAGE_WEIGHT_CACHE_TIER_LABEL_KEY, WeightCacheTier,
+    DGDR_API_VERSION_LABEL_KEY, DRR_QUANTUM_LABEL_KEY, DRR_QUEUE_LABEL_KEY, DeletionPolicy,
+    FAST_START_LABEL_KEY, FastStartMode, ForwardConnection, KvOffloadTier, ModelDeployment,
+    ModelDeploymentSpec, ModelObjectiveSpec, ModelPlacementSpec, ModelStorageSpec, ObjectiveMode,
+    ParetoTarget, PlacementCloud, RESERVED_STORAGE_LABEL_KEYS, ResidencyFence,
+    SERVING_TOPOLOGY_LABEL_KEY, SESSION_AFFINITY_LABEL_KEY, SESSION_AFFINITY_TTL_LABEL_KEY,
+    SLA_CLASS_LABEL_KEY, SLA_ITL_MS_LABEL_KEY, SLA_TTFT_MS_LABEL_KEY,
+    STORAGE_CMEK_KEY_URI_LABEL_KEY, STORAGE_KV_OFFLOAD_TIER_LABEL_KEY,
+    STORAGE_LORA_ADAPTER_REF_LABEL_KEY, STORAGE_WEIGHT_CACHE_TIER_LABEL_KEY, ServingSlaSpec,
+    ServingTopology, SessionAffinityMode, SessionAffinitySpec, SlaClass, SovereignIsolationClass,
+    WeightCacheTier,
 };
+use fwdi_deployments_operator::dynamo::compile_dgdr_v1beta2;
 use fwdi_deployments_operator::reconciler::{ReconcileOutcome, reconcile_model_deployment};
 use kube::CustomResourceExt;
 use serde::Deserialize;
@@ -27,6 +34,8 @@ fn apply_optional_fields(dep: &mut serde_json::Value, req: &serde_json::Value) {
         "maxReplicas",
         "labels",
         "storage",
+        "placement",
+        "objective",
     ] {
         if let Some(val) = req.get(field) {
             dep[field] = val.clone();
@@ -49,6 +58,15 @@ fn crds_serialize_valid_kubernetes_v1_schemas() {
     assert!(yaml.contains("kvOffloadTier"));
     assert!(yaml.contains("loraAdapterRef"));
     assert!(yaml.contains("cmekKeyUri"));
+    assert!(yaml.contains("placement"));
+    assert!(yaml.contains("residencyFence"));
+    assert!(yaml.contains("sovereignIsolationClass"));
+    assert!(yaml.contains("objective"));
+    assert!(yaml.contains("paretoTarget"));
+    assert!(yaml.contains("sla"));
+    assert!(yaml.contains("servingTopology"));
+    assert!(yaml.contains("sessionAffinity"));
+    assert!(yaml.contains("fastStart"));
 }
 
 #[tokio::test]
@@ -219,6 +237,12 @@ async fn reconciler_handles_create_drift_patch_412_conflict_retain_and_delete() 
         deletion_policy: DeletionPolicy::Retain,
         paused: false,
         storage: None,
+        placement: None,
+        objective: None,
+        sla: None,
+        serving_topology: None,
+        session_affinity: None,
+        fast_start: None,
     };
 
     // 1. Create
@@ -421,6 +445,12 @@ async fn reconciler_propagates_typed_storage_strips_reserved_labels_and_detects_
         deletion_policy: DeletionPolicy::Retain,
         paused: false,
         storage: None,
+        placement: None,
+        objective: None,
+        sla: None,
+        serving_topology: None,
+        session_affinity: None,
+        fast_start: None,
     };
 
     // 1. Create without storage -> storage omitted AND all reserved fwdi.ai/* storage labels stripped.
@@ -751,6 +781,12 @@ async fn reconciler_creates_deployment_directly_with_typed_storage_and_zero_stor
             lora_adapter_ref: Some(PINNED_LORA_REF.to_string()),
             cmek_key_uri: Some(LONG_HIERARCHICAL_CMEK_URI.to_string()),
         }),
+        placement: None,
+        objective: None,
+        sla: None,
+        serving_topology: None,
+        session_affinity: None,
+        fast_start: None,
     };
 
     let out = reconcile_model_deployment(&client, "clu1", "ml", "qwen", &spec, None, false).await;
@@ -817,6 +853,12 @@ async fn reconciler_rejects_invalid_storage_spec_with_degraded_condition_and_no_
             cmek_key_uri: Some("   ".to_string()),
             ..Default::default()
         }),
+        placement: None,
+        objective: None,
+        sla: None,
+        serving_topology: None,
+        session_affinity: None,
+        fast_start: None,
     };
 
     for invalid_cmek in ["   ", "not-a-kms-uri", "https://example.com/key"] {
@@ -1018,6 +1060,12 @@ async fn reconciler_delete_refreshes_stale_etag_and_never_swallows_lookup_errors
         deletion_policy: DeletionPolicy::Delete,
         paused: false,
         storage: None,
+        placement: None,
+        objective: None,
+        sla: None,
+        serving_topology: None,
+        session_affinity: None,
+        fast_start: None,
     };
 
     let stale_status = fwdi_deployments_operator::crd::ModelDeploymentStatus {
@@ -1137,4 +1185,478 @@ fn helm_chart_deployment_includes_datadog_ust_labels_env_and_json_log_annotation
     assert_eq!(env_val("DD_SERVICE"), Some("fwdi-deployments-operator"));
     assert_eq!(env_val("DD_ENV"), Some("prod"));
     assert!(env_val("DD_VERSION").is_some_and(|v| !v.is_empty()));
+}
+
+#[tokio::test]
+async fn reconciler_propagates_placement_objective_and_reconciles_serving_intent_drift() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    #[derive(Default)]
+    struct State {
+        created: Option<serde_json::Value>,
+        post_bodies: Vec<serde_json::Value>,
+        patch_bodies: Vec<serde_json::Value>,
+        generation: i64,
+    }
+    let state = Arc::new(Mutex::new(State::default()));
+    let state_bg = state.clone();
+
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 65536];
+            let n = socket.read(&mut buf).await.unwrap_or(0);
+            if n == 0 {
+                continue;
+            }
+            let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+            let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+            let first_line = head.lines().next().unwrap_or("");
+            let mut parts = first_line.split_whitespace();
+            let method = parts.next().unwrap_or("GET");
+            let path = parts.next().unwrap_or("/");
+
+            let (status, resp_json) = {
+                let mut st = state_bg.lock().unwrap();
+                if method == "GET" && path.starts_with("/v1/deployments") {
+                    let deps: Vec<_> = st.created.iter().cloned().collect();
+                    (
+                        200,
+                        serde_json::json!({ "deployments": deps, "hasMore": false }),
+                    )
+                } else if method == "POST" && path == "/v1/deployments" {
+                    let req: serde_json::Value = serde_json::from_str(body).unwrap();
+                    st.post_bodies.push(req.clone());
+                    st.generation = 1;
+                    let mut dep = serde_json::json!({
+                        "id": "dep_intent_1",
+                        "tenantId": "org_op",
+                        "name": req["name"],
+                        "modelId": req["modelId"],
+                        "tier": req["tier"],
+                        "status": "running",
+                        "gpuCount": req["gpuCount"],
+                        "tensorParallelSize": req["tensorParallelSize"],
+                        "alias": "op-alias",
+                        "desiredGeneration": st.generation,
+                        "observedGeneration": st.generation,
+                        "externalId": req["externalId"],
+                        "labels": req["labels"],
+                        "etag": "\"etag_v1\"",
+                        "createdAt": "2026-12-31T00:00:00Z",
+                        "updatedAt": "2026-12-31T00:00:00Z"
+                    });
+                    apply_optional_fields(&mut dep, &req);
+                    st.created = Some(dep.clone());
+                    (200, dep)
+                } else if method == "PATCH" && path == "/v1/deployments/dep_intent_1" {
+                    st.generation += 1;
+                    let next_gen = st.generation;
+                    let req: serde_json::Value = serde_json::from_str(body).unwrap();
+                    st.patch_bodies.push(req.clone());
+                    let dep = st.created.as_mut().unwrap();
+                    apply_optional_fields(dep, &req);
+                    dep["etag"] = serde_json::json!(format!("\"etag_v{next_gen}\""));
+                    dep["desiredGeneration"] = serde_json::json!(next_gen);
+                    dep["observedGeneration"] = serde_json::json!(next_gen);
+                    (200, dep.clone())
+                } else {
+                    (
+                        404,
+                        serde_json::json!({ "code": "NOT_FOUND", "message": "not found" }),
+                    )
+                }
+            };
+
+            let json = serde_json::to_string(&resp_json).unwrap();
+            let resp = format!(
+                "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                json.len(),
+                json
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let url = format!("http://{addr}");
+    let client = ForwardClient::new(ForwardClientConfig {
+        grid_base_url: url.clone(),
+        api_base_url: url.clone(),
+        auth_url: url,
+        auth: AuthMode::ApiKey("fwk_test_token".to_string()),
+        skip_real_sleep: true,
+        ..Default::default()
+    })
+    .unwrap();
+
+    let mut spec = ModelDeploymentSpec {
+        connection_ref: "prod-conn".to_string(),
+        name: "qwen-dynamo".to_string(),
+        model_id: "open/qwen3.8-flash".to_string(),
+        tier: "dedicated".to_string(),
+        gpu_count: 8,
+        tensor_parallel_size: 8,
+        max_model_len: Some(65536),
+        min_replicas: Some(1),
+        max_replicas: Some(8),
+        cluster_id: None,
+        labels: BTreeMap::from([("env".to_string(), "prod".to_string())]),
+        deletion_policy: DeletionPolicy::Retain,
+        paused: false,
+        storage: None,
+        placement: Some(ModelPlacementSpec {
+            cloud: Some(PlacementCloud::Aws),
+            region: Some("us-west-2".to_string()),
+            cell: Some("fwdi-usw2-prod".to_string()),
+            residency_fence: Some(ResidencyFence::UsStrict),
+            sovereign_isolation_class: Some(SovereignIsolationClass::DedicatedP0a),
+            allow_spot: Some(false),
+        }),
+        objective: Some(ModelObjectiveSpec {
+            mode: ObjectiveMode::Pareto,
+            pareto_target: Some(ParetoTarget::ThroughputPerGpu),
+        }),
+        sla: Some(ServingSlaSpec {
+            class: SlaClass::InteractiveP0,
+            ttft_ms: Some(180),
+            itl_ms: Some(25),
+        }),
+        serving_topology: Some(ServingTopology::ConditionalDisagg),
+        session_affinity: Some(SessionAffinitySpec {
+            mode: SessionAffinityMode::Soft24h,
+            ttl_seconds: None,
+        }),
+        fast_start: Some(FastStartMode::ModelExpress),
+    };
+
+    // Confirm DGDR v1beta2 compiles cleanly for the same spec.
+    let dgdr = compile_dgdr_v1beta2("ml", "qwen-dynamo", &spec).unwrap();
+    assert_eq!(dgdr.api_version, "nvidia.com/v1beta2");
+
+    // 1. Create sends non-null placement & objective + compiled serving-intent annotations.
+    let status1 =
+        match reconcile_model_deployment(&client, "clu1", "ml", "qwen-dynamo", &spec, None, false)
+            .await
+        {
+            ReconcileOutcome::Synced { status, .. } => status,
+            other => panic!("expected Synced on create, got {other:?}"),
+        };
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.post_bodies.len(), 1);
+        let post = &st.post_bodies[0];
+        assert_eq!(
+            post["placement"],
+            serde_json::json!({
+                "cloud": "aws",
+                "region": "us-west-2",
+                "cell": "fwdi-usw2-prod",
+                "residencyFence": "us_strict",
+                "sovereignIsolationClass": "dedicated_p0a",
+                "allowSpot": false,
+            })
+        );
+        assert_eq!(post["objective"], "pareto:throughput_per_gpu");
+        let labels = post["labels"].as_object().unwrap();
+        assert_eq!(
+            labels.get(DGDR_API_VERSION_LABEL_KEY),
+            Some(&serde_json::json!("nvidia.com/v1beta2"))
+        );
+        assert_eq!(
+            labels.get(SLA_CLASS_LABEL_KEY),
+            Some(&serde_json::json!("interactive_p0"))
+        );
+        assert_eq!(
+            labels.get(DRR_QUEUE_LABEL_KEY),
+            Some(&serde_json::json!("P0_interactive"))
+        );
+        assert_eq!(
+            labels.get(DRR_QUANTUM_LABEL_KEY),
+            Some(&serde_json::json!("4096"))
+        );
+        assert_eq!(
+            labels.get(SLA_TTFT_MS_LABEL_KEY),
+            Some(&serde_json::json!("180"))
+        );
+        assert_eq!(
+            labels.get(SLA_ITL_MS_LABEL_KEY),
+            Some(&serde_json::json!("25"))
+        );
+        assert_eq!(
+            labels.get(SERVING_TOPOLOGY_LABEL_KEY),
+            Some(&serde_json::json!("conditional_disagg"))
+        );
+        assert_eq!(
+            labels.get(SESSION_AFFINITY_LABEL_KEY),
+            Some(&serde_json::json!("soft_24h"))
+        );
+        assert_eq!(
+            labels.get(SESSION_AFFINITY_TTL_LABEL_KEY),
+            Some(&serde_json::json!("86400"))
+        );
+        assert_eq!(
+            labels.get(FAST_START_LABEL_KEY),
+            Some(&serde_json::json!("modelexpress"))
+        );
+    }
+
+    // 2. Second reconcile with unchanged intents is InSync (zero PATCHes).
+    let status_insync = match reconcile_model_deployment(
+        &client,
+        "clu1",
+        "ml",
+        "qwen-dynamo",
+        &spec,
+        Some(&status1),
+        false,
+    )
+    .await
+    {
+        ReconcileOutcome::Synced { status, .. } => status,
+        other => panic!("expected InSync, got {other:?}"),
+    };
+    assert_eq!(status_insync.conditions[0].reason, "InSync");
+    assert_eq!(state.lock().unwrap().patch_bodies.len(), 0);
+
+    // 3. Mutate serving intents -> triggers PATCH and converges cleanly to InSync.
+    spec.sla = Some(ServingSlaSpec {
+        class: SlaClass::BatchP2,
+        ttft_ms: None,
+        itl_ms: None,
+    });
+    spec.serving_topology = Some(ServingTopology::Aggregated);
+    spec.session_affinity = Some(SessionAffinitySpec {
+        mode: SessionAffinityMode::None,
+        ttl_seconds: None,
+    });
+    spec.fast_start = Some(FastStartMode::Snapshot);
+
+    let status2 = match reconcile_model_deployment(
+        &client,
+        "clu1",
+        "ml",
+        "qwen-dynamo",
+        &spec,
+        Some(&status_insync),
+        false,
+    )
+    .await
+    {
+        ReconcileOutcome::Synced { status, .. } => status,
+        other => panic!("expected Updated after serving intent drift, got {other:?}"),
+    };
+    assert_eq!(status2.conditions[0].reason, "Updated");
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.patch_bodies.len(), 1);
+        let patch_labels = st.patch_bodies[0]["labels"].as_object().unwrap();
+        assert_eq!(
+            patch_labels.get(SLA_CLASS_LABEL_KEY),
+            Some(&serde_json::json!("batch_p2"))
+        );
+        assert_eq!(
+            patch_labels.get(DRR_QUEUE_LABEL_KEY),
+            Some(&serde_json::json!("P2_batch"))
+        );
+        assert_eq!(
+            patch_labels.get(DRR_QUANTUM_LABEL_KEY),
+            Some(&serde_json::json!("512"))
+        );
+        assert!(patch_labels.get(SLA_TTFT_MS_LABEL_KEY).is_none());
+        assert!(patch_labels.get(SLA_ITL_MS_LABEL_KEY).is_none());
+        assert_eq!(
+            patch_labels.get(SERVING_TOPOLOGY_LABEL_KEY),
+            Some(&serde_json::json!("aggregated"))
+        );
+        assert_eq!(
+            patch_labels.get(SESSION_AFFINITY_LABEL_KEY),
+            Some(&serde_json::json!("none"))
+        );
+        assert!(patch_labels.get(SESSION_AFFINITY_TTL_LABEL_KEY).is_none());
+        assert_eq!(
+            patch_labels.get(FAST_START_LABEL_KEY),
+            Some(&serde_json::json!("snapshot"))
+        );
+    }
+
+    let status3 = match reconcile_model_deployment(
+        &client,
+        "clu1",
+        "ml",
+        "qwen-dynamo",
+        &spec,
+        Some(&status2),
+        false,
+    )
+    .await
+    {
+        ReconcileOutcome::Synced { status, .. } => status,
+        other => panic!("expected InSync after drift PATCH, got {other:?}"),
+    };
+    assert_eq!(status3.conditions[0].reason, "InSync");
+    assert_eq!(state.lock().unwrap().patch_bodies.len(), 1);
+
+    // 4. Clearing all serving intents removes compiled fwdi.ai/* annotations cleanly.
+    spec.sla = None;
+    spec.serving_topology = None;
+    spec.session_affinity = None;
+    spec.fast_start = None;
+    let status4 = match reconcile_model_deployment(
+        &client,
+        "clu1",
+        "ml",
+        "qwen-dynamo",
+        &spec,
+        Some(&status3),
+        false,
+    )
+    .await
+    {
+        ReconcileOutcome::Synced { status, .. } => status,
+        other => panic!("expected Updated after clearing serving intents, got {other:?}"),
+    };
+    assert_eq!(status4.conditions[0].reason, "Updated");
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.patch_bodies.len(), 2);
+        let cleared_labels = st.patch_bodies[1]["labels"].as_object().unwrap();
+        assert!(cleared_labels.keys().all(|k| !k.starts_with("fwdi.ai/")));
+        assert_eq!(cleared_labels.get("env"), Some(&serde_json::json!("prod")));
+    }
+}
+
+#[tokio::test]
+async fn reconciler_fail_closed_rejects_excluded_estates_and_sovereign_p0b_shared_spot_with_zero_api_calls()
+ {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let request_count = Arc::new(Mutex::new(0usize));
+    let request_count_bg = request_count.clone();
+
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            *request_count_bg.lock().unwrap() += 1;
+            let _ = socket
+                .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n")
+                .await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let url = format!("http://{addr}");
+    let client = ForwardClient::new(ForwardClientConfig {
+        grid_base_url: url.clone(),
+        api_base_url: url.clone(),
+        auth_url: url,
+        auth: AuthMode::ApiKey("fwk_test_token".to_string()),
+        skip_real_sleep: true,
+        ..Default::default()
+    })
+    .unwrap();
+
+    let base_spec = ModelDeploymentSpec {
+        connection_ref: "prod-conn".to_string(),
+        name: "qwen-guarded".to_string(),
+        model_id: "open/qwen3.8-flash".to_string(),
+        tier: "dedicated".to_string(),
+        gpu_count: 4,
+        tensor_parallel_size: 4,
+        max_model_len: None,
+        min_replicas: None,
+        max_replicas: None,
+        cluster_id: None,
+        labels: BTreeMap::new(),
+        deletion_policy: DeletionPolicy::Retain,
+        paused: false,
+        storage: None,
+        placement: None,
+        objective: None,
+        sla: None,
+        serving_topology: None,
+        session_affinity: None,
+        fast_start: None,
+    };
+
+    // 1. Excluded sovereign estates: ent-c050, 213598696081, lc-private-v2
+    for excluded in ["ent-c050", "213598696081", "lc-private-v2"] {
+        let mut spec = base_spec.clone();
+        spec.placement = Some(ModelPlacementSpec {
+            cell: Some(format!("cell-{excluded}")),
+            ..Default::default()
+        });
+        match reconcile_model_deployment(&client, "clu1", "ml", "qwen", &spec, None, false).await {
+            ReconcileOutcome::Degraded { status, .. } => {
+                assert_eq!(status.conditions[0].reason, "SovereignPolicyViolation");
+            }
+            other => {
+                panic!("expected SovereignPolicyViolation for {excluded}, got {other:?}")
+            }
+        }
+    }
+
+    // 2. Sovereign P0b requesting serverless (shared) tier
+    let mut p0b_shared = base_spec.clone();
+    p0b_shared.tier = "serverless".to_string();
+    p0b_shared.placement = Some(ModelPlacementSpec {
+        region: Some("europe-west4".to_string()),
+        residency_fence: Some(ResidencyFence::EuStrict),
+        sovereign_isolation_class: Some(SovereignIsolationClass::SovereignP0b),
+        allow_spot: Some(false),
+        ..Default::default()
+    });
+    match reconcile_model_deployment(&client, "clu1", "ml", "qwen", &p0b_shared, None, false).await
+    {
+        ReconcileOutcome::Degraded { status, .. } => {
+            assert_eq!(status.conditions[0].reason, "SovereignPolicyViolation");
+        }
+        other => panic!("expected SovereignPolicyViolation for P0b serverless, got {other:?}"),
+    }
+
+    // 3. Sovereign P0b requesting Spot capacity
+    let mut p0b_spot = base_spec.clone();
+    p0b_spot.tier = "private".to_string();
+    p0b_spot.placement = Some(ModelPlacementSpec {
+        region: Some("europe-west4".to_string()),
+        residency_fence: Some(ResidencyFence::EuStrict),
+        sovereign_isolation_class: Some(SovereignIsolationClass::SovereignP0b),
+        allow_spot: Some(true),
+        ..Default::default()
+    });
+    match reconcile_model_deployment(&client, "clu1", "ml", "qwen", &p0b_spot, None, false).await {
+        ReconcileOutcome::Degraded { status, .. } => {
+            assert_eq!(status.conditions[0].reason, "SovereignPolicyViolation");
+        }
+        other => panic!("expected SovereignPolicyViolation for P0b allowSpot, got {other:?}"),
+    }
+
+    // 4. Sovereign P0b requesting shared Spot encoder topology (epd)
+    let mut p0b_epd = base_spec.clone();
+    p0b_epd.tier = "private".to_string();
+    p0b_epd.placement = Some(ModelPlacementSpec {
+        region: Some("europe-west4".to_string()),
+        residency_fence: Some(ResidencyFence::EuStrict),
+        sovereign_isolation_class: Some(SovereignIsolationClass::SovereignP0b),
+        allow_spot: Some(false),
+        ..Default::default()
+    });
+    p0b_epd.serving_topology = Some(ServingTopology::Epd);
+    match reconcile_model_deployment(&client, "clu1", "ml", "qwen", &p0b_epd, None, false).await {
+        ReconcileOutcome::Degraded { status, .. } => {
+            assert_eq!(status.conditions[0].reason, "SovereignPolicyViolation");
+        }
+        other => panic!("expected SovereignPolicyViolation for P0b epd, got {other:?}"),
+    }
+
+    // 5. Deleting a policy-rejected CR with Retain still finalizes cleanly without API calls.
+    let out_del =
+        reconcile_model_deployment(&client, "clu1", "ml", "qwen", &p0b_epd, None, true).await;
+    assert_eq!(
+        out_del,
+        ReconcileOutcome::Deleted {
+            remote_deleted: false
+        }
+    );
+
+    assert_eq!(*request_count.lock().unwrap(), 0);
 }

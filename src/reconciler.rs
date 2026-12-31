@@ -1,7 +1,11 @@
 use crate::crd::{
     Condition, DeletionPolicy, KvOffloadTier, MANAGED_BY_LABEL_KEY, MANAGED_BY_LABEL_VAL,
-    ModelDeploymentSpec, ModelDeploymentStatus, ModelStorageSpec, RESERVED_STORAGE_LABEL_KEYS,
-    WeightCacheTier,
+    ModelDeploymentSpec, ModelDeploymentStatus, ModelStorageSpec,
+    RESERVED_SERVING_INTENT_LABEL_KEYS, RESERVED_STORAGE_LABEL_KEYS, WeightCacheTier,
+};
+use crate::dynamo::{
+    compile_deployment_annotations, to_client_objective, to_client_placement,
+    validate_deployment_spec,
 };
 use fwdi_client::{
     ClientError, CreateDeploymentRequest, DeploymentRecord, ForwardClient, UpdateDeploymentRequest,
@@ -279,9 +283,11 @@ pub fn validate_storage_spec(storage: &ModelStorageSpec) -> Result<(), String> {
 
 /// Effective remote label set merging user labels with operator ownership metadata.
 ///
-/// Reserved `fwdi.ai/*` storage label keys are unconditionally stripped so user-supplied
-/// `spec.labels` cannot bypass storage validation even when `spec.storage` is `None`.
-/// Declarative storage settings are transmitted exclusively via the typed `storage` field.
+/// Reserved `fwdi.ai/*` storage and serving-intent label keys are unconditionally stripped so
+/// user-supplied `spec.labels` cannot bypass typed validation even when declarative spec fields
+/// are `None`. Declarative storage settings are transmitted exclusively via the typed `storage`
+/// field, while serving-intent annotations are compiled deterministically via
+/// [`effective_labels_for_spec`].
 pub fn effective_labels(
     user_labels: &BTreeMap<String, String>,
     namespace: &str,
@@ -291,12 +297,28 @@ pub fn effective_labels(
     for reserved_key in RESERVED_STORAGE_LABEL_KEYS {
         out.remove(reserved_key);
     }
+    for reserved_key in RESERVED_SERVING_INTENT_LABEL_KEYS {
+        out.remove(reserved_key);
+    }
     out.insert(
         MANAGED_BY_LABEL_KEY.to_string(),
         MANAGED_BY_LABEL_VAL.to_string(),
     );
     out.insert("k8s-namespace".to_string(), namespace.to_string());
     out.insert("k8s-name".to_string(), name.to_string());
+    out
+}
+
+/// Effective remote label set combining sanitized user labels, operator ownership metadata, and
+/// compiled vendor-neutral serving-intent annotations (`sla`, `servingTopology`,
+/// `sessionAffinity`, `fastStart`).
+pub fn effective_labels_for_spec(
+    spec: &ModelDeploymentSpec,
+    namespace: &str,
+    name: &str,
+) -> BTreeMap<String, String> {
+    let mut out = effective_labels(&spec.labels, namespace, name);
+    out.extend(compile_deployment_annotations(spec));
     out
 }
 
@@ -319,8 +341,8 @@ pub fn build_create_request(
         external_id: Some(external_id.to_string()),
         labels: target_labels,
         cluster_id: spec.cluster_id.clone(),
-        placement: None,
-        objective: None,
+        placement: spec.placement.as_ref().map(to_client_placement),
+        objective: spec.objective.as_ref().map(to_client_objective),
         storage: target_storage,
     }
 }
@@ -509,16 +531,14 @@ pub async fn reconcile_model_deployment(
         };
     }
 
-    if let Some(storage) = spec.storage.as_ref()
-        && let Err(msg) = validate_storage_spec(storage)
-    {
+    if let Err(err) = validate_deployment_spec(namespace, cr_name, spec) {
         let mut status = prior_status.cloned().unwrap_or_default();
         status.external_id = Some(external_id);
         status.conditions = vec![Condition {
             r#type: "Degraded".to_string(),
             status: "True".to_string(),
-            reason: "InvalidStorageSpec".to_string(),
-            message: msg,
+            reason: err.reason.to_string(),
+            message: err.message,
             last_transition_time: None,
         }];
         return ReconcileOutcome::Degraded {
@@ -527,7 +547,7 @@ pub async fn reconcile_model_deployment(
         };
     }
 
-    let target_labels = effective_labels(&spec.labels, namespace, cr_name);
+    let target_labels = effective_labels_for_spec(spec, namespace, cr_name);
     let target_storage = spec.storage.as_ref().map(to_client_storage_spec);
 
     // 1. Discover existing deployment by externalId (idempotent across controller restarts).
@@ -679,6 +699,12 @@ mod tests {
             deletion_policy: DeletionPolicy::Retain,
             paused: false,
             storage,
+            placement: None,
+            objective: None,
+            sla: None,
+            serving_topology: None,
+            session_affinity: None,
+            fast_start: None,
         }
     }
 
@@ -1194,5 +1220,124 @@ mod tests {
             &target_labels,
             Some(&default_target)
         ));
+    }
+
+    #[test]
+    fn create_request_propagates_placement_objective_and_compiled_serving_intent_annotations() {
+        use crate::crd::{
+            DGDR_API_VERSION_LABEL_KEY, DRR_QUANTUM_LABEL_KEY, DRR_QUEUE_LABEL_KEY,
+            FAST_START_LABEL_KEY, FastStartMode, ModelObjectiveSpec, ModelPlacementSpec,
+            ObjectiveMode, ParetoTarget, PlacementCloud, ResidencyFence,
+            SERVING_TOPOLOGY_LABEL_KEY, SESSION_AFFINITY_LABEL_KEY, SESSION_AFFINITY_TTL_LABEL_KEY,
+            SLA_CLASS_LABEL_KEY, SLA_ITL_MS_LABEL_KEY, SLA_TTFT_MS_LABEL_KEY, ServingSlaSpec,
+            ServingTopology, SessionAffinityMode, SessionAffinitySpec, SlaClass,
+            SovereignIsolationClass,
+        };
+
+        let mut spec = sample_spec(None);
+        spec.labels.insert(
+            FAST_START_LABEL_KEY.to_string(),
+            "spoofed-value".to_string(),
+        );
+        spec.labels
+            .insert(SLA_CLASS_LABEL_KEY.to_string(), "flywheel_p3".to_string());
+        spec.placement = Some(ModelPlacementSpec {
+            cloud: Some(PlacementCloud::Aws),
+            region: Some("us-west-2".to_string()),
+            cell: Some("fwdi-usw2-prod".to_string()),
+            residency_fence: Some(ResidencyFence::UsStrict),
+            sovereign_isolation_class: Some(SovereignIsolationClass::DedicatedP0a),
+            allow_spot: Some(false),
+        });
+        spec.objective = Some(ModelObjectiveSpec {
+            mode: ObjectiveMode::Pareto,
+            pareto_target: Some(ParetoTarget::ThroughputPerUser),
+        });
+        spec.sla = Some(ServingSlaSpec {
+            class: SlaClass::InteractiveP0,
+            ttft_ms: Some(150),
+            itl_ms: Some(20),
+        });
+        spec.serving_topology = Some(ServingTopology::DisaggregatedPd);
+        spec.session_affinity = Some(SessionAffinitySpec {
+            mode: SessionAffinityMode::Soft24h,
+            ttl_seconds: None,
+        });
+        spec.fast_start = Some(FastStartMode::Gms);
+
+        let target_labels = effective_labels_for_spec(&spec, "ml", "qwen");
+        let create_req = build_create_request(&spec, "k8s:clu1:ml:qwen", target_labels, None);
+        let json = serde_json::to_value(&create_req).unwrap();
+
+        assert_eq!(
+            json["placement"],
+            serde_json::json!({
+                "cloud": "aws",
+                "region": "us-west-2",
+                "cell": "fwdi-usw2-prod",
+                "residencyFence": "us_strict",
+                "sovereignIsolationClass": "dedicated_p0a",
+                "allowSpot": false,
+            })
+        );
+        assert_eq!(json["objective"], "pareto:throughput_per_user");
+
+        let labels = json["labels"].as_object().unwrap();
+        assert_eq!(
+            labels.get(DGDR_API_VERSION_LABEL_KEY),
+            Some(&serde_json::json!("nvidia.com/v1beta2"))
+        );
+        assert_eq!(
+            labels.get(SLA_CLASS_LABEL_KEY),
+            Some(&serde_json::json!("interactive_p0"))
+        );
+        assert_eq!(
+            labels.get(DRR_QUEUE_LABEL_KEY),
+            Some(&serde_json::json!("P0_interactive"))
+        );
+        assert_eq!(
+            labels.get(DRR_QUANTUM_LABEL_KEY),
+            Some(&serde_json::json!("4096"))
+        );
+        assert_eq!(
+            labels.get(SLA_TTFT_MS_LABEL_KEY),
+            Some(&serde_json::json!("150"))
+        );
+        assert_eq!(
+            labels.get(SLA_ITL_MS_LABEL_KEY),
+            Some(&serde_json::json!("20"))
+        );
+        assert_eq!(
+            labels.get(SERVING_TOPOLOGY_LABEL_KEY),
+            Some(&serde_json::json!("disaggregated_pd"))
+        );
+        assert_eq!(
+            labels.get(SESSION_AFFINITY_LABEL_KEY),
+            Some(&serde_json::json!("soft_24h"))
+        );
+        assert_eq!(
+            labels.get(SESSION_AFFINITY_TTL_LABEL_KEY),
+            Some(&serde_json::json!("86400"))
+        );
+        assert_eq!(
+            labels.get(FAST_START_LABEL_KEY),
+            Some(&serde_json::json!("gms"))
+        );
+    }
+
+    #[test]
+    fn effective_labels_strips_spoofed_serving_intent_keys_when_intents_are_unset() {
+        let mut user = BTreeMap::from([("env".to_string(), "prod".to_string())]);
+        for key in RESERVED_SERVING_INTENT_LABEL_KEYS {
+            user.insert(key.to_string(), "spoofed".to_string());
+        }
+        let labels = effective_labels(&user, "ml", "qwen");
+        for key in RESERVED_SERVING_INTENT_LABEL_KEYS {
+            assert!(
+                !labels.contains_key(key),
+                "expected reserved intent label {key} to be stripped"
+            );
+        }
+        assert!(labels.keys().all(|k| !k.starts_with("fwdi.ai/")));
     }
 }
