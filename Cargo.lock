@@ -542,9 +542,8 @@ dependencies = [
 
 [[package]]
 name = "fwdi-client"
-version = "0.3.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b03a77ecddc867a865570d311370878c3a557f331daeaed3e32e57192e1721c"
+version = "0.3.7"
+source = "git+https://github.com/fwdi-ai/fwdi-rs.git?rev=1c9ffe36db59da63a6d84f09556402e35ef2f23f#1c9ffe36db59da63a6d84f09556402e35ef2f23f"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.2.17",

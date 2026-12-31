@@ -11,6 +11,15 @@ pub const STORAGE_KV_OFFLOAD_TIER_LABEL_KEY: &str = "fwdi.ai/kv-offload-tier";
 pub const STORAGE_LORA_ADAPTER_REF_LABEL_KEY: &str = "fwdi.ai/lora-adapter-ref";
 pub const STORAGE_CMEK_KEY_URI_LABEL_KEY: &str = "fwdi.ai/cmek-key-uri";
 
+/// Reserved storage label keys stripped unconditionally from user `spec.labels`.
+/// Declarative storage policy is sent exclusively through the typed `storage` request field.
+pub const RESERVED_STORAGE_LABEL_KEYS: [&str; 4] = [
+    STORAGE_WEIGHT_CACHE_TIER_LABEL_KEY,
+    STORAGE_KV_OFFLOAD_TIER_LABEL_KEY,
+    STORAGE_LORA_ADAPTER_REF_LABEL_KEY,
+    STORAGE_CMEK_KEY_URI_LABEL_KEY,
+];
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum ConnectionAuthMode {

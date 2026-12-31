@@ -1,8 +1,7 @@
 use crate::crd::{
-    Condition, DeletionPolicy, MANAGED_BY_LABEL_KEY, MANAGED_BY_LABEL_VAL, ModelDeploymentSpec,
-    ModelDeploymentStatus, ModelStorageSpec, STORAGE_CMEK_KEY_URI_LABEL_KEY,
-    STORAGE_KV_OFFLOAD_TIER_LABEL_KEY, STORAGE_LORA_ADAPTER_REF_LABEL_KEY,
-    STORAGE_WEIGHT_CACHE_TIER_LABEL_KEY,
+    Condition, DeletionPolicy, KvOffloadTier, MANAGED_BY_LABEL_KEY, MANAGED_BY_LABEL_VAL,
+    ModelDeploymentSpec, ModelDeploymentStatus, ModelStorageSpec, RESERVED_STORAGE_LABEL_KEYS,
+    WeightCacheTier,
 };
 use fwdi_client::{
     ClientError, CreateDeploymentRequest, DeploymentRecord, ForwardClient, UpdateDeploymentRequest,
@@ -10,87 +9,337 @@ use fwdi_client::{
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+const MAX_LORA_ADAPTER_REF_LEN: usize = 512;
+const MAX_CMEK_KEY_URI_LEN: usize = 1024;
+
+impl From<WeightCacheTier> for fwdi_client::WeightCacheTier {
+    fn from(tier: WeightCacheTier) -> Self {
+        match tier {
+            WeightCacheTier::Auto => Self::Auto,
+            WeightCacheTier::Standard => Self::Standard,
+            WeightCacheTier::Performance => Self::Performance,
+            WeightCacheTier::Extreme => Self::Extreme,
+        }
+    }
+}
+
+impl From<KvOffloadTier> for fwdi_client::KvOffloadTier {
+    fn from(tier: KvOffloadTier) -> Self {
+        match tier {
+            KvOffloadTier::Auto => Self::Auto,
+            KvOffloadTier::None => Self::None,
+            KvOffloadTier::Extreme => Self::Extreme,
+        }
+    }
+}
+
+impl From<&ModelStorageSpec> for fwdi_client::ModelStorageSpec {
+    fn from(storage: &ModelStorageSpec) -> Self {
+        Self {
+            weight_cache_tier: storage.weight_cache_tier.into(),
+            kv_offload_tier: storage.kv_offload_tier.into(),
+            lora_adapter_ref: storage.lora_adapter_ref.clone(),
+            cmek_key_uri: storage.cmek_key_uri.clone(),
+        }
+    }
+}
+
+/// Convert a CRD `ModelStorageSpec` into the typed Forward API `fwdi_client::ModelStorageSpec`.
+pub fn to_client_storage_spec(storage: &ModelStorageSpec) -> fwdi_client::ModelStorageSpec {
+    storage.into()
+}
+
 /// Deterministic externalId binding a Kubernetes CR to its remote Forward deployment.
 pub fn build_external_id(cluster_uid: &str, namespace: &str, name: &str) -> String {
     format!("k8s:{cluster_uid}:{namespace}:{name}")
 }
 
-/// Validate declarative storage fields before reconciling against the remote Forward API.
-pub fn validate_storage_spec(storage: &ModelStorageSpec) -> Result<(), String> {
-    if let Some(lora_ref) = storage.lora_adapter_ref.as_deref() {
-        if lora_ref.trim().is_empty() {
-            return Err("spec.storage.loraAdapterRef must not be empty or whitespace".to_string());
+fn is_valid_kms_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg != "."
+        && seg != ".."
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
+fn is_valid_hierarchical_kms_uri(uri: &str) -> bool {
+    let parts: Vec<&str> = uri.split('/').collect();
+    match parts.as_slice() {
+        [
+            "projects",
+            project,
+            "locations",
+            location,
+            "keyRings",
+            keyring,
+            "cryptoKeys",
+            key,
+        ] => {
+            is_valid_kms_segment(project)
+                && is_valid_kms_segment(location)
+                && is_valid_kms_segment(keyring)
+                && is_valid_kms_segment(key)
         }
-        if lora_ref
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control())
-        {
+        [
+            "projects",
+            project,
+            "locations",
+            location,
+            "keyRings",
+            keyring,
+            "cryptoKeys",
+            key,
+            "cryptoKeyVersions",
+            version,
+        ] => {
+            is_valid_kms_segment(project)
+                && is_valid_kms_segment(location)
+                && is_valid_kms_segment(keyring)
+                && is_valid_kms_segment(key)
+                && is_valid_kms_segment(version)
+        }
+        _ => false,
+    }
+}
+
+fn is_valid_arn_kms_uri(uri: &str) -> bool {
+    let parts: Vec<&str> = uri.splitn(6, ':').collect();
+    let [arn, partition, service, region, account, resource] = parts.as_slice() else {
+        return false;
+    };
+    if *arn != "arn" || !matches!(*partition, "aws" | "aws-us-gov" | "aws-cn") || *service != "kms"
+    {
+        return false;
+    }
+    if region.is_empty()
+        || region.starts_with('-')
+        || region.ends_with('-')
+        || !region
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return false;
+    }
+    if account.len() != 12 || !account.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    if let Some(key_id) = resource.strip_prefix("key/") {
+        return is_valid_kms_segment(key_id) && !key_id.contains(':');
+    }
+    if let Some(alias) = resource.strip_prefix("alias/") {
+        return !alias.is_empty()
+            && !alias.starts_with('/')
+            && !alias.ends_with('/')
+            && alias
+                .split('/')
+                .all(|seg| is_valid_kms_segment(seg) && !seg.contains(':'));
+    }
+    false
+}
+
+fn is_valid_kms_scheme_uri(uri: &str) -> bool {
+    let Some(rest) = uri.strip_prefix("kms://") else {
+        return false;
+    };
+    !rest.is_empty()
+        && !rest.starts_with('/')
+        && !rest.ends_with('/')
+        && rest.split('/').all(is_valid_kms_segment)
+}
+
+fn validate_lora_adapter_ref(lora_ref: &str) -> Result<(), String> {
+    if lora_ref.trim().is_empty() {
+        return Err("spec.storage.loraAdapterRef must not be empty or whitespace".to_string());
+    }
+    if lora_ref
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(
+            "spec.storage.loraAdapterRef must not contain whitespace or control characters"
+                .to_string(),
+        );
+    }
+    if lora_ref.len() > MAX_LORA_ADAPTER_REF_LEN {
+        return Err(format!(
+            "spec.storage.loraAdapterRef must not exceed {MAX_LORA_ADAPTER_REF_LEN} characters"
+        ));
+    }
+
+    let (base_ref, digest) = match lora_ref.split_once('@') {
+        Some((base, digest)) => (base, Some(digest)),
+        None => (lora_ref, None),
+    };
+
+    if let Some(digest) = digest {
+        let Some(hex) = digest.strip_prefix("sha256:") else {
             return Err(
-                "spec.storage.loraAdapterRef must not contain whitespace or control characters"
+                "spec.storage.loraAdapterRef digest must use '@sha256:<64-hex>' format".to_string(),
+            );
+        };
+        if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(
+                "spec.storage.loraAdapterRef '@sha256:' digest must be exactly 64 hexadecimal characters"
                     .to_string(),
             );
         }
     }
-    if let Some(cmek_uri) = storage.cmek_key_uri.as_deref() {
-        if cmek_uri.trim().is_empty() {
-            return Err("spec.storage.cmekKeyUri must not be empty or whitespace".to_string());
-        }
-        if cmek_uri
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control())
+
+    let path_part = if let Some((scheme, rest)) = base_ref.split_once("://") {
+        if scheme.is_empty()
+            || !scheme
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphabetic())
+            || !scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
         {
+            return Err("spec.storage.loraAdapterRef has an invalid URI scheme".to_string());
+        }
+        rest
+    } else {
+        base_ref
+    };
+
+    if path_part.is_empty() || path_part.starts_with('/') || path_part.ends_with('/') {
+        return Err(
+            "spec.storage.loraAdapterRef must be a non-empty artifact reference".to_string(),
+        );
+    }
+
+    let segments: Vec<&str> = path_part.split('/').collect();
+    for (idx, seg) in segments.iter().enumerate() {
+        if seg.is_empty() || *seg == "." || *seg == ".." {
             return Err(
-                "spec.storage.cmekKeyUri must not contain whitespace or control characters"
+                "spec.storage.loraAdapterRef must not contain empty or relative path segments"
                     .to_string(),
             );
         }
+        if !seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
+        {
+            return Err("spec.storage.loraAdapterRef contains unsupported characters".to_string());
+        }
+        if let Some((left, right)) = seg.split_once(':') {
+            let allowed_colon_pos = idx == 0 || idx + 1 == segments.len();
+            if !allowed_colon_pos || left.is_empty() || right.is_empty() || right.contains(':') {
+                return Err(
+                    "spec.storage.loraAdapterRef has an invalid ':' tag or port qualifier"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_cmek_key_uri(cmek_uri: &str) -> Result<(), String> {
+    if cmek_uri.trim().is_empty() {
+        return Err("spec.storage.cmekKeyUri must not be empty or whitespace".to_string());
+    }
+    if cmek_uri
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(
+            "spec.storage.cmekKeyUri must not contain whitespace or control characters".to_string(),
+        );
+    }
+    if cmek_uri.len() > MAX_CMEK_KEY_URI_LEN {
+        return Err(format!(
+            "spec.storage.cmekKeyUri must not exceed {MAX_CMEK_KEY_URI_LEN} characters"
+        ));
+    }
+    if is_valid_hierarchical_kms_uri(cmek_uri)
+        || is_valid_arn_kms_uri(cmek_uri)
+        || is_valid_kms_scheme_uri(cmek_uri)
+    {
+        return Ok(());
+    }
+    Err(
+        "spec.storage.cmekKeyUri must be a valid KMS key URI ('projects/.../locations/.../keyRings/.../cryptoKeys/...', 'arn:aws:kms:...', or 'kms://...')"
+            .to_string(),
+    )
+}
+
+/// Validate declarative storage fields before reconciling against the remote Forward API.
+pub fn validate_storage_spec(storage: &ModelStorageSpec) -> Result<(), String> {
+    if let Some(lora_ref) = storage.lora_adapter_ref.as_deref() {
+        validate_lora_adapter_ref(lora_ref)?;
+    }
+    if let Some(cmek_uri) = storage.cmek_key_uri.as_deref() {
+        validate_cmek_key_uri(cmek_uri)?;
     }
     Ok(())
 }
 
-/// Effective remote label set merging user labels with operator ownership and declarative storage metadata.
+/// Effective remote label set merging user labels with operator ownership metadata.
+///
+/// Reserved `fwdi.ai/*` storage label keys are unconditionally stripped so user-supplied
+/// `spec.labels` cannot bypass storage validation even when `spec.storage` is `None`.
+/// Declarative storage settings are transmitted exclusively via the typed `storage` field.
 pub fn effective_labels(
     user_labels: &BTreeMap<String, String>,
     namespace: &str,
     name: &str,
-    storage: Option<&ModelStorageSpec>,
 ) -> BTreeMap<String, String> {
     let mut out = user_labels.clone();
+    for reserved_key in RESERVED_STORAGE_LABEL_KEYS {
+        out.remove(reserved_key);
+    }
     out.insert(
         MANAGED_BY_LABEL_KEY.to_string(),
         MANAGED_BY_LABEL_VAL.to_string(),
     );
     out.insert("k8s-namespace".to_string(), namespace.to_string());
     out.insert("k8s-name".to_string(), name.to_string());
-
-    if let Some(storage) = storage {
-        out.insert(
-            STORAGE_WEIGHT_CACHE_TIER_LABEL_KEY.to_string(),
-            storage.weight_cache_tier.as_str().to_string(),
-        );
-        out.insert(
-            STORAGE_KV_OFFLOAD_TIER_LABEL_KEY.to_string(),
-            storage.kv_offload_tier.as_str().to_string(),
-        );
-        if let Some(lora_ref) = storage.lora_adapter_ref.as_deref() {
-            out.insert(
-                STORAGE_LORA_ADAPTER_REF_LABEL_KEY.to_string(),
-                lora_ref.to_string(),
-            );
-        } else {
-            out.remove(STORAGE_LORA_ADAPTER_REF_LABEL_KEY);
-        }
-        if let Some(cmek_uri) = storage.cmek_key_uri.as_deref() {
-            out.insert(
-                STORAGE_CMEK_KEY_URI_LABEL_KEY.to_string(),
-                cmek_uri.to_string(),
-            );
-        } else {
-            out.remove(STORAGE_CMEK_KEY_URI_LABEL_KEY);
-        }
-    }
-
     out
+}
+
+/// Build the typed `CreateDeploymentRequest` for a `ModelDeployment` reconciliation.
+pub fn build_create_request(
+    spec: &ModelDeploymentSpec,
+    external_id: &str,
+    target_labels: BTreeMap<String, String>,
+    target_storage: Option<fwdi_client::ModelStorageSpec>,
+) -> CreateDeploymentRequest {
+    CreateDeploymentRequest {
+        name: spec.name.clone(),
+        model_id: spec.model_id.clone(),
+        tier: spec.tier.clone(),
+        gpu_count: Some(spec.gpu_count),
+        tensor_parallel_size: Some(spec.tensor_parallel_size),
+        max_model_len: spec.max_model_len,
+        min_replicas: spec.min_replicas,
+        max_replicas: spec.max_replicas,
+        external_id: Some(external_id.to_string()),
+        labels: target_labels,
+        cluster_id: spec.cluster_id.clone(),
+        placement: None,
+        objective: None,
+        storage: target_storage,
+    }
+}
+
+/// Build the typed `UpdateDeploymentRequest` for reconciling deployment drift.
+pub fn build_update_request(
+    spec: &ModelDeploymentSpec,
+    target_labels: BTreeMap<String, String>,
+    target_storage: Option<fwdi_client::ModelStorageSpec>,
+) -> UpdateDeploymentRequest {
+    UpdateDeploymentRequest {
+        gpu_count: Some(spec.gpu_count),
+        tensor_parallel_size: Some(spec.tensor_parallel_size),
+        max_model_len: spec.max_model_len,
+        min_replicas: spec.min_replicas,
+        max_replicas: spec.max_replicas,
+        labels: Some(target_labels),
+        storage: target_storage,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,14 +394,20 @@ fn make_status(
     }
 }
 
-fn needs_patch(
+/// Determine whether a remote `DeploymentRecord` has drifted from the desired CR spec.
+pub fn needs_patch(
     existing: &DeploymentRecord,
     spec: &ModelDeploymentSpec,
     target_labels: &BTreeMap<String, String>,
+    target_storage: Option<&fwdi_client::ModelStorageSpec>,
 ) -> bool {
     existing.gpu_count != spec.gpu_count
         || existing.tensor_parallel_size != spec.tensor_parallel_size
         || existing.labels != *target_labels
+        || existing.max_model_len != spec.max_model_len
+        || existing.min_replicas != spec.min_replicas
+        || existing.max_replicas != spec.max_replicas
+        || existing.storage.as_ref() != target_storage
 }
 
 /// Pure, deterministic reconciliation step for one `ModelDeployment` against `ForwardClient`.
@@ -260,7 +515,8 @@ pub async fn reconcile_model_deployment(
         };
     }
 
-    let target_labels = effective_labels(&spec.labels, namespace, cr_name, spec.storage.as_ref());
+    let target_labels = effective_labels(&spec.labels, namespace, cr_name);
+    let target_storage = spec.storage.as_ref().map(to_client_storage_spec);
 
     // 1. Discover existing deployment by externalId (idempotent across controller restarts).
     let existing = match client
@@ -275,21 +531,8 @@ pub async fn reconcile_model_deployment(
 
     match existing {
         None => {
-            let create_req = CreateDeploymentRequest {
-                name: spec.name.clone(),
-                model_id: spec.model_id.clone(),
-                tier: spec.tier.clone(),
-                gpu_count: Some(spec.gpu_count),
-                tensor_parallel_size: Some(spec.tensor_parallel_size),
-                max_model_len: spec.max_model_len,
-                min_replicas: spec.min_replicas,
-                max_replicas: spec.max_replicas,
-                external_id: Some(external_id.clone()),
-                labels: target_labels,
-                cluster_id: spec.cluster_id.clone(),
-                placement: None,
-                objective: None,
-            };
+            let create_req =
+                build_create_request(spec, &external_id, target_labels, target_storage);
             let idem_key = format!("op-create-{external_id}");
             match client.create_deployment(&create_req, Some(idem_key)).await {
                 Ok(created) => {
@@ -312,15 +555,8 @@ pub async fn reconcile_model_deployment(
             }
         }
         Some(dep) => {
-            if needs_patch(&dep, spec, &target_labels) {
-                let patch_req = UpdateDeploymentRequest {
-                    gpu_count: Some(spec.gpu_count),
-                    tensor_parallel_size: Some(spec.tensor_parallel_size),
-                    max_model_len: spec.max_model_len,
-                    min_replicas: spec.min_replicas,
-                    max_replicas: spec.max_replicas,
-                    labels: Some(target_labels),
-                };
+            if needs_patch(&dep, spec, &target_labels, target_storage.as_ref()) {
+                let patch_req = build_update_request(spec, target_labels, target_storage);
                 match client
                     .update_deployment(&dep.id, &patch_req, dep.etag.clone())
                     .await
@@ -396,12 +632,90 @@ fn degraded_outcome(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crd::{KvOffloadTier, WeightCacheTier};
+    use crate::crd::{
+        STORAGE_CMEK_KEY_URI_LABEL_KEY, STORAGE_KV_OFFLOAD_TIER_LABEL_KEY,
+        STORAGE_LORA_ADAPTER_REF_LABEL_KEY, STORAGE_WEIGHT_CACHE_TIER_LABEL_KEY,
+    };
+
+    const LONG_HIERARCHICAL_CMEK_URI: &str = "projects/prod-inference-platform-01/locations/us-central1/keyRings/inference-model-weights-keyring-primary/cryptoKeys/deployment-cmek-key-primary-v1/cryptoKeyVersions/42";
+    const PINNED_LORA_REF: &str = "registry.example.internal/org/domain-adapter@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn sample_spec(storage: Option<ModelStorageSpec>) -> ModelDeploymentSpec {
+        ModelDeploymentSpec {
+            connection_ref: "prod-conn".to_string(),
+            name: "qwen-prod".to_string(),
+            model_id: "open/qwen3.8-flash".to_string(),
+            tier: "dedicated".to_string(),
+            gpu_count: 4,
+            tensor_parallel_size: 4,
+            max_model_len: Some(32768),
+            min_replicas: Some(1),
+            max_replicas: Some(4),
+            cluster_id: Some("clu_prod_1".to_string()),
+            labels: BTreeMap::from([("env".to_string(), "prod".to_string())]),
+            deletion_policy: DeletionPolicy::Retain,
+            paused: false,
+            storage,
+        }
+    }
+
+    fn sample_existing_record(
+        spec: &ModelDeploymentSpec,
+        labels: BTreeMap<String, String>,
+        storage: Option<fwdi_client::ModelStorageSpec>,
+    ) -> DeploymentRecord {
+        DeploymentRecord {
+            id: "dep_1".to_string(),
+            tenant_id: "org_1".to_string(),
+            name: spec.name.clone(),
+            model_id: spec.model_id.clone(),
+            tier: spec.tier.clone(),
+            status: "running".to_string(),
+            gpu_count: spec.gpu_count,
+            tensor_parallel_size: spec.tensor_parallel_size,
+            max_model_len: spec.max_model_len,
+            min_replicas: spec.min_replicas,
+            max_replicas: spec.max_replicas,
+            storage,
+            alias: "qwen-prod".to_string(),
+            desired_generation: 1,
+            observed_generation: Some(1),
+            external_id: Some("k8s:clu1:ml:qwen".to_string()),
+            labels,
+            desired_state: Some("running".to_string()),
+            observed_state: Some("running".to_string()),
+            etag: Some("\"etag_v1\"".to_string()),
+            cluster_id: spec.cluster_id.clone(),
+            created_at: "2026-12-30T00:00:00Z".to_string(),
+            updated_at: "2026-12-30T00:00:00Z".to_string(),
+            extra: BTreeMap::new(),
+        }
+    }
 
     #[test]
-    fn effective_labels_without_storage_has_zero_storage_labels() {
-        let user = BTreeMap::from([("env".to_string(), "prod".to_string())]);
-        let labels = effective_labels(&user, "ml", "qwen", None);
+    fn effective_labels_unconditionally_strips_reserved_storage_labels() {
+        let user = BTreeMap::from([
+            ("env".to_string(), "prod".to_string()),
+            ("team".to_string(), "inference".to_string()),
+            (
+                STORAGE_WEIGHT_CACHE_TIER_LABEL_KEY.to_string(),
+                "extreme".to_string(),
+            ),
+            (
+                STORAGE_KV_OFFLOAD_TIER_LABEL_KEY.to_string(),
+                "extreme".to_string(),
+            ),
+            (
+                STORAGE_LORA_ADAPTER_REF_LABEL_KEY.to_string(),
+                "spoofed/adapter".to_string(),
+            ),
+            (
+                STORAGE_CMEK_KEY_URI_LABEL_KEY.to_string(),
+                "kms://spoofed/key".to_string(),
+            ),
+            (MANAGED_BY_LABEL_KEY.to_string(), "someone-else".to_string()),
+        ]);
+        let labels = effective_labels(&user, "ml", "qwen");
 
         assert_eq!(
             labels,
@@ -413,100 +727,438 @@ mod tests {
                     MANAGED_BY_LABEL_KEY.to_string(),
                     MANAGED_BY_LABEL_VAL.to_string(),
                 ),
+                ("team".to_string(), "inference".to_string()),
             ])
         );
+        for reserved in RESERVED_STORAGE_LABEL_KEYS {
+            assert!(!labels.contains_key(reserved));
+        }
         assert!(labels.keys().all(|k| !k.starts_with("fwdi.ai/")));
     }
 
     #[test]
-    fn effective_labels_with_storage_emits_canonical_vendor_neutral_labels() {
-        let user = BTreeMap::from([
-            ("env".to_string(), "prod".to_string()),
-            (
-                STORAGE_WEIGHT_CACHE_TIER_LABEL_KEY.to_string(),
-                "stale".to_string(),
-            ),
-            (
-                STORAGE_LORA_ADAPTER_REF_LABEL_KEY.to_string(),
-                "stale/adapter".to_string(),
-            ),
-        ]);
-
-        let default_storage = ModelStorageSpec::default();
-        let default_labels = effective_labels(&user, "ml", "qwen", Some(&default_storage));
+    fn to_client_storage_spec_maps_all_tiers_and_optional_refs() {
         assert_eq!(
-            default_labels
-                .get(STORAGE_WEIGHT_CACHE_TIER_LABEL_KEY)
-                .map(String::as_str),
-            Some("auto")
+            fwdi_client::WeightCacheTier::from(WeightCacheTier::Auto),
+            fwdi_client::WeightCacheTier::Auto
         );
         assert_eq!(
-            default_labels
-                .get(STORAGE_KV_OFFLOAD_TIER_LABEL_KEY)
-                .map(String::as_str),
-            Some("auto")
+            fwdi_client::WeightCacheTier::from(WeightCacheTier::Standard),
+            fwdi_client::WeightCacheTier::Standard
         );
-        assert!(!default_labels.contains_key(STORAGE_LORA_ADAPTER_REF_LABEL_KEY));
-        assert!(!default_labels.contains_key(STORAGE_CMEK_KEY_URI_LABEL_KEY));
+        assert_eq!(
+            fwdi_client::WeightCacheTier::from(WeightCacheTier::Performance),
+            fwdi_client::WeightCacheTier::Performance
+        );
+        assert_eq!(
+            fwdi_client::WeightCacheTier::from(WeightCacheTier::Extreme),
+            fwdi_client::WeightCacheTier::Extreme
+        );
 
-        let full_storage = ModelStorageSpec {
+        assert_eq!(
+            fwdi_client::KvOffloadTier::from(KvOffloadTier::Auto),
+            fwdi_client::KvOffloadTier::Auto
+        );
+        assert_eq!(
+            fwdi_client::KvOffloadTier::from(KvOffloadTier::None),
+            fwdi_client::KvOffloadTier::None
+        );
+        assert_eq!(
+            fwdi_client::KvOffloadTier::from(KvOffloadTier::Extreme),
+            fwdi_client::KvOffloadTier::Extreme
+        );
+
+        let crd_storage = ModelStorageSpec {
             weight_cache_tier: WeightCacheTier::Performance,
             kv_offload_tier: KvOffloadTier::Extreme,
-            lora_adapter_ref: Some("org/lora-v2".to_string()),
-            cmek_key_uri: Some("kms://keys/team-a".to_string()),
+            lora_adapter_ref: Some(PINNED_LORA_REF.to_string()),
+            cmek_key_uri: Some(LONG_HIERARCHICAL_CMEK_URI.to_string()),
         };
-        let full_labels = effective_labels(&user, "ml", "qwen", Some(&full_storage));
+        let converted = to_client_storage_spec(&crd_storage);
         assert_eq!(
-            full_labels
-                .get(STORAGE_WEIGHT_CACHE_TIER_LABEL_KEY)
-                .map(String::as_str),
-            Some("performance")
-        );
-        assert_eq!(
-            full_labels
-                .get(STORAGE_KV_OFFLOAD_TIER_LABEL_KEY)
-                .map(String::as_str),
-            Some("extreme")
-        );
-        assert_eq!(
-            full_labels
-                .get(STORAGE_LORA_ADAPTER_REF_LABEL_KEY)
-                .map(String::as_str),
-            Some("org/lora-v2")
-        );
-        assert_eq!(
-            full_labels
-                .get(STORAGE_CMEK_KEY_URI_LABEL_KEY)
-                .map(String::as_str),
-            Some("kms://keys/team-a")
+            converted,
+            fwdi_client::ModelStorageSpec {
+                weight_cache_tier: fwdi_client::WeightCacheTier::Performance,
+                kv_offload_tier: fwdi_client::KvOffloadTier::Extreme,
+                lora_adapter_ref: Some(PINNED_LORA_REF.to_string()),
+                cmek_key_uri: Some(LONG_HIERARCHICAL_CMEK_URI.to_string()),
+            }
         );
     }
 
     #[test]
-    fn validate_storage_spec_accepts_valid_and_rejects_empty_or_whitespace() {
+    fn validate_storage_spec_accepts_long_kms_uris_and_sha256_lora_refs() {
+        assert!(LONG_HIERARCHICAL_CMEK_URI.len() > 128);
         assert!(validate_storage_spec(&ModelStorageSpec::default()).is_ok());
-        assert!(
-            validate_storage_spec(&ModelStorageSpec {
+
+        let long_hierarchical_no_version = "projects/prod-inference-platform-01/locations/europe-west4/keyRings/inference-model-weights-keyring-primary/cryptoKeys/deployment-cmek-key-primary-v1";
+        assert!(long_hierarchical_no_version.len() > 128);
+
+        let long_arn_alias = "arn:aws:kms:us-west-2:123456789012:alias/forward-intelligence/production/inference-model-weights/customer-managed-encryption-key-primary-v1";
+        assert!(long_arn_alias.len() > 128);
+
+        let long_kms_scheme = "kms://tenants/org-prod-01/locations/us-central1/keyRings/inference-model-weights-keyring-primary/cryptoKeys/deployment-cmek-key-v1/cryptoKeyVersions/42";
+        assert!(long_kms_scheme.len() > 128);
+
+        for valid_cmek in [
+            LONG_HIERARCHICAL_CMEK_URI,
+            long_hierarchical_no_version,
+            "projects/p1/locations/us-central1/keyRings/ring-1/cryptoKeys/key-1",
+            "arn:aws:kms:us-east-1:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab",
+            "arn:aws:kms:eu-west-1:123456789012:key/mrk-0123456789abcdef0123456789abcdef",
+            "arn:aws-us-gov:kms:us-gov-west-1:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab",
+            long_arn_alias,
+            "kms://keys/prod-model-key",
+            long_kms_scheme,
+        ] {
+            let spec = ModelStorageSpec {
                 weight_cache_tier: WeightCacheTier::Extreme,
                 kv_offload_tier: KvOffloadTier::None,
-                lora_adapter_ref: Some("org/lora-adapter-v1".to_string()),
-                cmek_key_uri: Some("kms://keys/prod-model-key".to_string()),
-            })
-            .is_ok()
+                lora_adapter_ref: None,
+                cmek_key_uri: Some(valid_cmek.to_string()),
+            };
+            assert!(
+                validate_storage_spec(&spec).is_ok(),
+                "expected valid cmekKeyUri: {valid_cmek}"
+            );
+        }
+
+        for valid_lora in [
+            "org/lora-adapter-v1",
+            "org/lora-adapter:v2.1",
+            PINNED_LORA_REF,
+            "org/support-lora@sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+            "registry.example.internal:5000/org/domain-adapter:v1@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "oci://registry.example.internal/org/domain-adapter@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "hf://org/lora-adapter",
+        ] {
+            let spec = ModelStorageSpec {
+                lora_adapter_ref: Some(valid_lora.to_string()),
+                ..Default::default()
+            };
+            assert!(
+                validate_storage_spec(&spec).is_ok(),
+                "expected valid loraAdapterRef: {valid_lora}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_storage_spec_rejects_malformed_cmek_uris_and_lora_refs() {
+        let too_long_cmek = format!("kms://keys/{}", "a".repeat(MAX_CMEK_KEY_URI_LEN));
+        for invalid_cmek in [
+            "",
+            "   ",
+            "\t\n",
+            "not-a-kms-uri",
+            "https://example.com/keys/prod",
+            "file:///etc/passwd",
+            "projects/p1/locations/us-central1",
+            "projects/p1/locations/us-central1/keyRings/ring-1/cryptoKeys/",
+            "projects/p1/locations/us-central1/keyRings/../cryptoKeys/k1",
+            "projects/p1/locations/us-central1/keyRings/ring-1/cryptoKeys/k1/extra",
+            "projects/p1/locations/us-central1/keyRings/ring 1/cryptoKeys/k1",
+            "arn:aws:s3:::my-bucket",
+            "arn:aws:kms::123456789012:key/abc",
+            "arn:aws:kms:us-east-1:12345:key/abc",
+            "arn:aws:kms:us-east-1:123456789012:key/",
+            "arn:aws:kms:us-east-1:123456789012:key/a/b",
+            "arn:aws:kms:us-east-1:123456789012:alias/",
+            "arn:aws:kms:us-east-1:123456789012:secret/abc",
+            "kms://",
+            "kms:///leading",
+            "kms://keys/trailing/",
+            "kms://keys//empty",
+            "kms://keys/../escape",
+            "kms://keys/prod key",
+            "kms://keys/prod\nkey",
+            too_long_cmek.as_str(),
+        ] {
+            let bad = ModelStorageSpec {
+                cmek_key_uri: Some(invalid_cmek.to_string()),
+                ..Default::default()
+            };
+            assert!(
+                validate_storage_spec(&bad).is_err(),
+                "expected invalid cmekKeyUri to fail: {invalid_cmek:?}"
+            );
+        }
+
+        let too_long_lora = format!("org/{}", "a".repeat(MAX_LORA_ADAPTER_REF_LEN));
+        let non_hex_64 = format!("org/adapter@sha256:{}", "z".repeat(64));
+        for invalid_lora in [
+            "",
+            "   ",
+            "\t\n",
+            "org/adapter v1",
+            "org/adapter\n",
+            "org/adapter\x00",
+            "@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "org/adapter@",
+            "org/adapter@sha256:short",
+            non_hex_64.as_str(),
+            "org/adapter@md5:0123456789abcdef0123456789abcdef",
+            "org/../secret",
+            "org/./adapter",
+            "org//adapter",
+            "/org/adapter",
+            "org/adapter/",
+            "org/adapter:",
+            "org:bad/mid:bad/adapter",
+            "oci://",
+            "1bad://org/adapter",
+            "org/adapter;id",
+            too_long_lora.as_str(),
+        ] {
+            let bad = ModelStorageSpec {
+                lora_adapter_ref: Some(invalid_lora.to_string()),
+                ..Default::default()
+            };
+            assert!(
+                validate_storage_spec(&bad).is_err(),
+                "expected invalid loraAdapterRef to fail: {invalid_lora:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn create_and_update_requests_emit_typed_storage_without_storage_labels() {
+        let mut spec = sample_spec(Some(ModelStorageSpec {
+            weight_cache_tier: WeightCacheTier::Extreme,
+            kv_offload_tier: KvOffloadTier::Extreme,
+            lora_adapter_ref: Some(PINNED_LORA_REF.to_string()),
+            cmek_key_uri: Some(LONG_HIERARCHICAL_CMEK_URI.to_string()),
+        }));
+        spec.labels.insert(
+            STORAGE_WEIGHT_CACHE_TIER_LABEL_KEY.to_string(),
+            "standard".to_string(),
+        );
+        spec.labels.insert(
+            STORAGE_CMEK_KEY_URI_LABEL_KEY.to_string(),
+            "kms://stale/key".to_string(),
         );
 
-        for invalid in ["", "   ", "\t\n", "org/adapter v1", "org/adapter\n"] {
-            let bad_lora = ModelStorageSpec {
-                lora_adapter_ref: Some(invalid.to_string()),
-                ..Default::default()
-            };
-            assert!(validate_storage_spec(&bad_lora).is_err());
+        let target_labels = effective_labels(&spec.labels, "ml", "qwen");
+        let target_storage = spec.storage.as_ref().map(to_client_storage_spec);
 
-            let bad_cmek = ModelStorageSpec {
-                cmek_key_uri: Some(invalid.to_string()),
-                ..Default::default()
-            };
-            assert!(validate_storage_spec(&bad_cmek).is_err());
-        }
+        let create_req = build_create_request(
+            &spec,
+            "k8s:clu1:ml:qwen",
+            target_labels.clone(),
+            target_storage.clone(),
+        );
+        let create_json = serde_json::to_value(&create_req).unwrap();
+        assert_eq!(
+            create_json["storage"],
+            serde_json::json!({
+                "weightCacheTier": "extreme",
+                "kvOffloadTier": "extreme",
+                "loraAdapterRef": PINNED_LORA_REF,
+                "cmekKeyUri": LONG_HIERARCHICAL_CMEK_URI,
+            })
+        );
+        let create_labels = create_json["labels"].as_object().unwrap();
+        assert_eq!(create_labels.get("env"), Some(&serde_json::json!("prod")));
+        assert!(create_labels.keys().all(|k| !k.starts_with("fwdi.ai/")));
+
+        let update_req = build_update_request(&spec, target_labels, target_storage);
+        let update_json = serde_json::to_value(&update_req).unwrap();
+        assert_eq!(
+            update_json["storage"],
+            serde_json::json!({
+                "weightCacheTier": "extreme",
+                "kvOffloadTier": "extreme",
+                "loraAdapterRef": PINNED_LORA_REF,
+                "cmekKeyUri": LONG_HIERARCHICAL_CMEK_URI,
+            })
+        );
+        let update_labels = update_json["labels"].as_object().unwrap();
+        assert_eq!(update_labels.get("env"), Some(&serde_json::json!("prod")));
+        assert!(update_labels.keys().all(|k| !k.starts_with("fwdi.ai/")));
+
+        // When spec.storage is None, storage is omitted and reserved labels remain stripped.
+        spec.storage = None;
+        let none_labels = effective_labels(&spec.labels, "ml", "qwen");
+        let create_none =
+            build_create_request(&spec, "k8s:clu1:ml:qwen", none_labels.clone(), None);
+        let create_none_json = serde_json::to_value(&create_none).unwrap();
+        assert!(create_none_json.get("storage").is_none());
+        assert!(
+            create_none_json["labels"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .all(|k| !k.starts_with("fwdi.ai/"))
+        );
+
+        let update_none = build_update_request(&spec, none_labels, None);
+        let update_none_json = serde_json::to_value(&update_none).unwrap();
+        assert!(update_none_json.get("storage").is_none());
+        assert!(
+            update_none_json["labels"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .all(|k| !k.starts_with("fwdi.ai/"))
+        );
+    }
+
+    #[test]
+    fn needs_patch_detects_gpu_tp_labels_context_replicas_and_storage_drift() {
+        let base_storage = ModelStorageSpec {
+            weight_cache_tier: WeightCacheTier::Performance,
+            kv_offload_tier: KvOffloadTier::Extreme,
+            lora_adapter_ref: Some(PINNED_LORA_REF.to_string()),
+            cmek_key_uri: Some(LONG_HIERARCHICAL_CMEK_URI.to_string()),
+        };
+        let base_spec = sample_spec(Some(base_storage.clone()));
+        let target_labels = effective_labels(&base_spec.labels, "ml", "qwen");
+        let target_storage = base_spec.storage.as_ref().map(to_client_storage_spec);
+        let existing =
+            sample_existing_record(&base_spec, target_labels.clone(), target_storage.clone());
+
+        assert!(!needs_patch(
+            &existing,
+            &base_spec,
+            &target_labels,
+            target_storage.as_ref()
+        ));
+
+        // 1. gpu_count drift
+        let mut drifted = base_spec.clone();
+        drifted.gpu_count = 8;
+        assert!(needs_patch(
+            &existing,
+            &drifted,
+            &target_labels,
+            target_storage.as_ref()
+        ));
+
+        // 2. tensor_parallel_size drift
+        let mut drifted = base_spec.clone();
+        drifted.tensor_parallel_size = 8;
+        assert!(needs_patch(
+            &existing,
+            &drifted,
+            &target_labels,
+            target_storage.as_ref()
+        ));
+
+        // 3. labels drift
+        let mut other_labels = target_labels.clone();
+        other_labels.insert("tier-tag".to_string(), "canary".to_string());
+        assert!(needs_patch(
+            &existing,
+            &base_spec,
+            &other_labels,
+            target_storage.as_ref()
+        ));
+
+        // 4. max_model_len drift (value change and None)
+        let mut drifted = base_spec.clone();
+        drifted.max_model_len = Some(65536);
+        assert!(needs_patch(
+            &existing,
+            &drifted,
+            &target_labels,
+            target_storage.as_ref()
+        ));
+        drifted.max_model_len = None;
+        assert!(needs_patch(
+            &existing,
+            &drifted,
+            &target_labels,
+            target_storage.as_ref()
+        ));
+
+        // 5. min_replicas drift (value change and None)
+        let mut drifted = base_spec.clone();
+        drifted.min_replicas = Some(2);
+        assert!(needs_patch(
+            &existing,
+            &drifted,
+            &target_labels,
+            target_storage.as_ref()
+        ));
+        drifted.min_replicas = None;
+        assert!(needs_patch(
+            &existing,
+            &drifted,
+            &target_labels,
+            target_storage.as_ref()
+        ));
+
+        // 6. max_replicas drift (value change and None)
+        let mut drifted = base_spec.clone();
+        drifted.max_replicas = Some(8);
+        assert!(needs_patch(
+            &existing,
+            &drifted,
+            &target_labels,
+            target_storage.as_ref()
+        ));
+        drifted.max_replicas = None;
+        assert!(needs_patch(
+            &existing,
+            &drifted,
+            &target_labels,
+            target_storage.as_ref()
+        ));
+
+        // 7. storage drift (tier change, lora change, cmek change, Some->None, None->Some)
+        let mut tier_drifted = target_storage.clone().unwrap();
+        tier_drifted.weight_cache_tier = fwdi_client::WeightCacheTier::Extreme;
+        assert!(needs_patch(
+            &existing,
+            &base_spec,
+            &target_labels,
+            Some(&tier_drifted)
+        ));
+
+        let mut kv_drifted = target_storage.clone().unwrap();
+        kv_drifted.kv_offload_tier = fwdi_client::KvOffloadTier::None;
+        assert!(needs_patch(
+            &existing,
+            &base_spec,
+            &target_labels,
+            Some(&kv_drifted)
+        ));
+
+        let mut lora_drifted = target_storage.clone().unwrap();
+        lora_drifted.lora_adapter_ref = Some("org/other-adapter".to_string());
+        assert!(needs_patch(
+            &existing,
+            &base_spec,
+            &target_labels,
+            Some(&lora_drifted)
+        ));
+
+        let mut cmek_drifted = target_storage.clone().unwrap();
+        cmek_drifted.cmek_key_uri = Some("kms://keys/rotated-v2".to_string());
+        assert!(needs_patch(
+            &existing,
+            &base_spec,
+            &target_labels,
+            Some(&cmek_drifted)
+        ));
+
+        // Some -> None
+        assert!(needs_patch(&existing, &base_spec, &target_labels, None));
+
+        // None -> Some
+        let mut existing_no_storage = existing.clone();
+        existing_no_storage.storage = None;
+        assert!(needs_patch(
+            &existing_no_storage,
+            &base_spec,
+            &target_labels,
+            target_storage.as_ref()
+        ));
+        assert!(!needs_patch(
+            &existing_no_storage,
+            &base_spec,
+            &target_labels,
+            None
+        ));
     }
 }
