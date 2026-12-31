@@ -3,6 +3,10 @@ kind: Service
 metadata:
   name: {{ .Release.Name }}-metrics
   namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: fwdi-deployments-operator
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 spec:
   selector:
     app.kubernetes.io/name: fwdi-deployments-operator

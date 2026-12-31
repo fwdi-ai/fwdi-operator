@@ -874,3 +874,196 @@ async fn reconciler_rejects_invalid_storage_spec_with_degraded_condition_and_no_
 
     assert_eq!(*request_count.lock().unwrap(), 0);
 }
+
+#[tokio::test]
+async fn reconciler_delete_refreshes_stale_etag_and_never_swallows_lookup_errors() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    #[derive(Default)]
+    struct State {
+        fail_list: bool,
+        live_etag: String,
+        seen_if_match: Vec<String>,
+        deleted: bool,
+    }
+    let state = Arc::new(Mutex::new(State {
+        fail_list: true,
+        live_etag: "\"etag_fresh_v9\"".to_string(),
+        ..Default::default()
+    }));
+    let state_bg = state.clone();
+
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 65536];
+            let n = socket.read(&mut buf).await.unwrap_or(0);
+            if n == 0 {
+                continue;
+            }
+            let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+            let (head, _) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+            let first_line = head.lines().next().unwrap_or("");
+            let mut parts = first_line.split_whitespace();
+            let method = parts.next().unwrap_or("GET");
+            let path = parts.next().unwrap_or("/");
+            let if_match = head
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.eq_ignore_ascii_case("if-match")
+                        .then(|| v.trim().to_string())
+                })
+                .unwrap_or_default();
+
+            let (status, resp_json) = {
+                let mut st = state_bg.lock().unwrap();
+                if method == "GET" && path.starts_with("/v1/deployments") {
+                    if st.fail_list {
+                        (
+                            500,
+                            serde_json::json!({
+                                "code": "INTERNAL_ERROR",
+                                "message": "transient control-plane error"
+                            }),
+                        )
+                    } else if st.deleted {
+                        (
+                            200,
+                            serde_json::json!({ "deployments": [], "hasMore": false }),
+                        )
+                    } else {
+                        (
+                            200,
+                            serde_json::json!({
+                                "deployments": [{
+                                    "id": "dep_del_1",
+                                    "tenantId": "org_op",
+                                    "name": "qwen-del",
+                                    "modelId": "open/qwen3.8-flash",
+                                    "tier": "serverless",
+                                    "status": "running",
+                                    "gpuCount": 1,
+                                    "tensorParallelSize": 1,
+                                    "alias": "qwen-del",
+                                    "desiredGeneration": 9,
+                                    "observedGeneration": 9,
+                                    "externalId": "k8s:clu1:ml:qwen-del",
+                                    "labels": {},
+                                    "etag": st.live_etag,
+                                    "createdAt": "2026-12-30T00:00:00Z",
+                                    "updatedAt": "2026-12-30T00:00:00Z"
+                                }],
+                                "hasMore": false
+                            }),
+                        )
+                    }
+                } else if method == "DELETE" && path == "/v1/deployments/dep_del_1" {
+                    st.seen_if_match.push(if_match.clone());
+                    if if_match == st.live_etag {
+                        st.deleted = true;
+                        (200, serde_json::json!({ "status": "deleted" }))
+                    } else {
+                        (
+                            412,
+                            serde_json::json!({
+                                "code": "PRECONDITION_FAILED",
+                                "message": "stale ETag",
+                                "retryable": false
+                            }),
+                        )
+                    }
+                } else {
+                    (
+                        404,
+                        serde_json::json!({ "code": "NOT_FOUND", "message": "not found" }),
+                    )
+                }
+            };
+
+            let json = serde_json::to_string(&resp_json).unwrap();
+            let resp = format!(
+                "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                json.len(),
+                json
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let url = format!("http://{addr}");
+    let client = ForwardClient::new(ForwardClientConfig {
+        grid_base_url: url.clone(),
+        api_base_url: url.clone(),
+        auth_url: url,
+        auth: AuthMode::ApiKey("fwk_test_token".to_string()),
+        skip_real_sleep: true,
+        ..Default::default()
+    })
+    .unwrap();
+
+    let spec = ModelDeploymentSpec {
+        connection_ref: "prod-conn".to_string(),
+        name: "qwen-del".to_string(),
+        model_id: "open/qwen3.8-flash".to_string(),
+        tier: "serverless".to_string(),
+        gpu_count: 1,
+        tensor_parallel_size: 1,
+        max_model_len: None,
+        min_replicas: None,
+        max_replicas: None,
+        cluster_id: None,
+        labels: BTreeMap::new(),
+        deletion_policy: DeletionPolicy::Delete,
+        paused: false,
+        storage: None,
+    };
+
+    let stale_status = fwdi_deployments_operator::crd::ModelDeploymentStatus {
+        deployment_id: Some("dep_del_1".to_string()),
+        etag: Some("\"etag_stale_v1\"".to_string()),
+        ..Default::default()
+    };
+
+    // 1. Transient lookup failure during delete MUST return Degraded (never silently Deleted).
+    let out_err = reconcile_model_deployment(
+        &client,
+        "clu1",
+        "ml",
+        "qwen-del",
+        &spec,
+        Some(&stale_status),
+        true,
+    )
+    .await;
+    match out_err {
+        ReconcileOutcome::Degraded { status, .. } => {
+            assert_eq!(status.conditions[0].reason, "DeleteLookupFailed");
+        }
+        other => panic!("expected Degraded(DeleteLookupFailed), got {other:?}"),
+    }
+
+    // 2. Once list succeeds, reconciler uses the FRESH ETag from the live record instead of
+    //    looping forever on stale prior_status.etag.
+    state.lock().unwrap().fail_list = false;
+    let out_ok = reconcile_model_deployment(
+        &client,
+        "clu1",
+        "ml",
+        "qwen-del",
+        &spec,
+        Some(&stale_status),
+        true,
+    )
+    .await;
+    assert_eq!(
+        out_ok,
+        ReconcileOutcome::Deleted {
+            remote_deleted: true
+        }
+    );
+    let st = state.lock().unwrap();
+    assert!(st.deleted);
+    assert_eq!(st.seen_if_match, vec!["\"etag_fresh_v9\"".to_string()]);
+}
