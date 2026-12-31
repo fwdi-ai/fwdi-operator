@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end Kubernetes Operator lifecycle proof (`ENG-9876`):
+# End-to-end Kubernetes Operator lifecycle proof:
 #   install -> non-root/RO-rootfs/metrics/health checks -> CR apply -> upgrade ->
 #   rollback -> uninstall -> verify CRD & ModelDeployment (paid deployment) retained.
 set -euo pipefail
@@ -49,6 +49,7 @@ sleep 2
 curl -fsS http://127.0.0.1:18081/healthz | grep -q '"ok"'
 curl -fsS http://127.0.0.1:18081/readyz | grep -q '"ok"'
 curl -fsS http://127.0.0.1:18081/metrics | grep -q 'fwdi_operator_up 1'
+curl -fsS http://127.0.0.1:18081/metrics | grep -q 'fwdi_operator_ready 1'
 kill "$PF_PID" 2>/dev/null || true
 trap - EXIT
 

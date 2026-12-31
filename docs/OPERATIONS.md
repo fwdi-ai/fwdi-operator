@@ -9,7 +9,7 @@ Every release publishes a digest-pinned OCI Helm chart and multi-arch distroless
 cosign verify \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   --certificate-identity-regexp '^https://github\.com/fwdi-ai/fwdi-operator/\.github/workflows/release\.yml@refs/tags/v' \
-  ghcr.io/fwdi-ai/charts/fwdi-deployments-operator:0.1.0
+  ghcr.io/fwdi-ai/charts/fwdi-deployments-operator:0.1.3
 
 # Verify the immutable container image signature by digest
 cosign verify \
@@ -20,16 +20,17 @@ cosign verify \
 
 ## 2. Security Posture
 
-- Runs as non-root UID/GID `65532` (`gcr.io/distroless/cc-debian12:nonroot`) with `seccompProfile.type: RuntimeDefault`.
+- Runs as non-root UID/GID `65532` (`gcr.io/distroless/cc-debian13:nonroot`, built on matching `rust:1-slim-trixie` for native `linux/amd64` + `linux/arm64` ABI parity) with `seccompProfile.type: RuntimeDefault`.
 - `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, and all Linux capabilities dropped (`drop: [ALL]`).
 - Least-privilege RBAC (`forward.fwdi.ai` CRDs + status subresources, `secrets: [get]`, `events: [create, patch]`) — never requires `cluster-admin`.
+- `ForwardConnection.spec.projectedTokenPath` is strictly confined to `/var/run/secrets/fwdi.ai/` (blocking reads of the operator's own Kubernetes API ServiceAccount token), and `gridUrl`/`authUrl` require `https://`.
 - CRDs carry `"helm.sh/resource-policy": keep` and `ModelDeployment` defaults to `deletionPolicy: Retain`, so `helm upgrade`, `helm rollback`, and `helm uninstall` never delete paid Forward deployments unless a user explicitly sets `deletionPolicy: Delete` and deletes the CR.
 
 ## 3. Enterprise Networking (Proxies, Private Registries, Custom CA)
 
 ```bash
 helm upgrade --install fwdi-operator \
-  oci://ghcr.io/fwdi-ai/charts/fwdi-deployments-operator --version 0.1.0 \
+  oci://ghcr.io/fwdi-ai/charts/fwdi-deployments-operator --version 0.1.3 \
   --namespace fwdi-system --create-namespace \
   --set image.repository=registry.corp.example/fwdi/fwdi-deployments-operator \
   --set image.digest=sha256:<verified-digest> \

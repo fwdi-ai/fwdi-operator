@@ -394,6 +394,22 @@ fn make_status(
     }
 }
 
+fn is_default_storage(storage: &fwdi_client::ModelStorageSpec) -> bool {
+    *storage == fwdi_client::ModelStorageSpec::default()
+}
+
+fn storage_differs(
+    existing: Option<&fwdi_client::ModelStorageSpec>,
+    target: Option<&fwdi_client::ModelStorageSpec>,
+) -> bool {
+    match (existing, target) {
+        (None, None) => false,
+        (Some(e), None) => !is_default_storage(e),
+        (None, Some(t)) => !is_default_storage(t),
+        (Some(e), Some(t)) => e != t,
+    }
+}
+
 /// Determine whether a remote `DeploymentRecord` has drifted from the desired CR spec.
 pub fn needs_patch(
     existing: &DeploymentRecord,
@@ -407,7 +423,7 @@ pub fn needs_patch(
         || existing.max_model_len != spec.max_model_len
         || existing.min_replicas != spec.min_replicas
         || existing.max_replicas != spec.max_replicas
-        || existing.storage.as_ref() != target_storage
+        || storage_differs(existing.storage.as_ref(), target_storage)
 }
 
 /// Pure, deterministic reconciliation step for one `ModelDeployment` against `ForwardClient`.
@@ -428,19 +444,24 @@ pub async fn reconcile_model_deployment(
                 remote_deleted: false,
             };
         }
-        let target_id = prior_status.and_then(|s| s.deployment_id.clone());
-        let resolved_id = match target_id {
-            Some(id) => Some(id),
-            None => client
-                .list_deployments(Some(&external_id), &BTreeMap::new(), Some(10), None)
-                .await
-                .ok()
-                .and_then(|list| list.deployments.into_iter().find(|d| d.status != "deleted"))
-                .map(|d| d.id),
+        // Always resolve the live deployment and fresh ETag before deleting so stale
+        // prior_status ETags cannot trap deletion in an infinite 412 loop, and never
+        // swallow transient lookup errors as "already deleted".
+        let live_dep = match client
+            .list_deployments(Some(&external_id), &BTreeMap::new(), Some(10), None)
+            .await
+        {
+            Ok(list) => list
+                .deployments
+                .into_iter()
+                .find(|d| !d.status.eq_ignore_ascii_case("deleted")),
+            Err(err) => {
+                return degraded_outcome(prior_status, &external_id, "DeleteLookupFailed", err);
+            }
         };
-        if let Some(dep_id) = resolved_id {
-            let etag = prior_status.and_then(|s| s.etag.clone());
-            match client.delete_deployment(&dep_id, etag).await {
+
+        if let Some(dep) = live_dep {
+            match client.delete_deployment(&dep.id, dep.etag.clone()).await {
                 Ok(_) => {
                     return ReconcileOutcome::Deleted {
                         remote_deleted: true,
@@ -458,21 +479,12 @@ pub async fn reconcile_model_deployment(
                     };
                 }
                 Err(err) => {
-                    return ReconcileOutcome::Degraded {
-                        status: ModelDeploymentStatus {
-                            deployment_id: Some(dep_id),
-                            external_id: Some(external_id),
-                            conditions: vec![Condition {
-                                r#type: "Degraded".to_string(),
-                                status: "True".to_string(),
-                                reason: "DeleteFailed".to_string(),
-                                message: err.to_string(),
-                                last_transition_time: None,
-                            }],
-                            ..Default::default()
-                        },
-                        requeue_after: Duration::from_secs(15),
-                    };
+                    let mut outcome =
+                        degraded_outcome(prior_status, &external_id, "DeleteFailed", err);
+                    if let ReconcileOutcome::Degraded { ref mut status, .. } = outcome {
+                        status.deployment_id = Some(dep.id);
+                    }
+                    return outcome;
                 }
             }
         }
@@ -523,7 +535,10 @@ pub async fn reconcile_model_deployment(
         .list_deployments(Some(&external_id), &BTreeMap::new(), Some(10), None)
         .await
     {
-        Ok(list) => list.deployments.into_iter().find(|d| d.status != "deleted"),
+        Ok(list) => list
+            .deployments
+            .into_iter()
+            .find(|d| !d.status.eq_ignore_ascii_case("deleted")),
         Err(err) => {
             return degraded_outcome(prior_status, &external_id, "ListFailed", err);
         }
@@ -556,7 +571,15 @@ pub async fn reconcile_model_deployment(
         }
         Some(dep) => {
             if needs_patch(&dep, spec, &target_labels, target_storage.as_ref()) {
-                let patch_req = build_update_request(spec, target_labels, target_storage);
+                // If user explicitly removed a previously non-default spec.storage, send
+                // an explicit default ModelStorageSpec so the server resets back to auto.
+                let patch_storage = target_storage.or_else(|| {
+                    dep.storage
+                        .as_ref()
+                        .filter(|s| !is_default_storage(s))
+                        .map(|_| fwdi_client::ModelStorageSpec::default())
+                });
+                let patch_req = build_update_request(spec, target_labels, patch_storage);
                 match client
                     .update_deployment(&dep.id, &patch_req, dep.etag.clone())
                     .await
@@ -1154,11 +1177,22 @@ mod tests {
             &target_labels,
             target_storage.as_ref()
         ));
+        // Server-defaulted storage (`auto`/`auto`, no LoRA/CMEK) with omitted spec.storage must NOT
+        // trigger an infinite PATCH loop.
+        let mut existing_default_storage = existing.clone();
+        existing_default_storage.storage = Some(fwdi_client::ModelStorageSpec::default());
+        assert!(!needs_patch(
+            &existing_default_storage,
+            &base_spec,
+            &target_labels,
+            None
+        ));
+        let default_target = fwdi_client::ModelStorageSpec::default();
         assert!(!needs_patch(
             &existing_no_storage,
             &base_spec,
             &target_labels,
-            None
+            Some(&default_target)
         ));
     }
 }

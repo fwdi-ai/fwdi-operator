@@ -38,8 +38,12 @@ grep -q 'SSL_CERT_FILE' "$TMP_DIR/rendered-enterprise.yaml"
 grep -q 'private-regcred' "$TMP_DIR/rendered-enterprise.yaml"
 grep -q 'kind: ServiceMonitor' "$TMP_DIR/rendered-enterprise.yaml"
 
-# Fail closed if any internal codename, account ID, or retired brand leaks into chart sources or rendered YAML.
-LEAK_PATTERN='(forlex|oikos|axiom|ent-c050|lc-private-v2|213598696081|868017909494|793872273046|forlex\.cloud|forlex\.internal)'
+# Assert Service metadata labels match ServiceMonitor selector so Prometheus actually scrapes metrics.
+awk '/^kind: Service$/,/^---$/' "$TMP_DIR/rendered-enterprise.yaml" | grep -q 'app.kubernetes.io/name: fwdi-deployments-operator'
+awk '/^kind: Service$/,/^---$/' "$TMP_DIR/rendered-enterprise.yaml" | grep -q 'app.kubernetes.io/instance: fwdi-op'
+
+# Fail closed if any internal codename, account ID, issue ID, or retired brand/alias leaks into chart sources or rendered YAML.
+LEAK_PATTERN='(forlex|oikos|axiom|ent-c050|lc-private-v2|213598696081|868017909494|793872273046|forlex\.cloud|forlex\.internal|forwardintelligence\.ai|ENG-[0-9]+)'
 if grep -rniE "$LEAK_PATTERN" "$CHART_DIR" "$TMP_DIR/rendered-cluster.yaml" "$TMP_DIR/rendered-enterprise.yaml"; then
   echo "ERROR: internal name or account identifier leaked into Helm chart!" >&2
   exit 1

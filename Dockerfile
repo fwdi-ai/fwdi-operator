@@ -1,4 +1,4 @@
-FROM rust:1-slim AS builder
+FROM rust:1-slim-trixie AS builder
 WORKDIR /src
 RUN apt-get update \
     && apt-get install -y --no-install-recommends git ca-certificates \
@@ -7,7 +7,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 RUN cargo build --release --locked
 
-FROM gcr.io/distroless/cc-debian12:nonroot
+FROM gcr.io/distroless/cc-debian13:nonroot
 LABEL org.opencontainers.image.source="https://github.com/fwdi-ai/fwdi-operator" \
       org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.title="fwdi-deployments-operator" \
