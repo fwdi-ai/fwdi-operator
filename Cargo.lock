@@ -542,8 +542,8 @@ dependencies = [
 
 [[package]]
 name = "fwdi-client"
-version = "0.3.7"
-source = "git+https://github.com/fwdi-ai/fwdi-rs.git?rev=1c9ffe36db59da63a6d84f09556402e35ef2f23f#1c9ffe36db59da63a6d84f09556402e35ef2f23f"
+version = "0.3.8"
+source = "git+https://github.com/fwdi-ai/fwdi-rs.git?rev=be1684d3500cca7f58262c8174db38fd81e3fd8e#be1684d3500cca7f58262c8174db38fd81e3fd8e"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.2.17",
