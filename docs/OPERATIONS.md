@@ -9,7 +9,7 @@ Every release publishes a digest-pinned OCI Helm chart and multi-arch distroless
 cosign verify \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   --certificate-identity-regexp '^https://github\.com/fwdi-ai/fwdi-operator/\.github/workflows/release\.yml@refs/tags/v' \
-  ghcr.io/fwdi-ai/charts/fwdi-deployments-operator:0.1.3
+  ghcr.io/fwdi-ai/charts/fwdi-deployments-operator:0.1.4
 
 # Verify the immutable container image signature by digest
 cosign verify \
@@ -30,7 +30,7 @@ cosign verify \
 
 ```bash
 helm upgrade --install fwdi-operator \
-  oci://ghcr.io/fwdi-ai/charts/fwdi-deployments-operator --version 0.1.3 \
+  oci://ghcr.io/fwdi-ai/charts/fwdi-deployments-operator --version 0.1.4 \
   --namespace fwdi-system --create-namespace \
   --set image.repository=registry.corp.example/fwdi/fwdi-deployments-operator \
   --set image.digest=sha256:<verified-digest> \

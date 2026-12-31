@@ -11,6 +11,18 @@ pub const STORAGE_KV_OFFLOAD_TIER_LABEL_KEY: &str = "fwdi.ai/kv-offload-tier";
 pub const STORAGE_LORA_ADAPTER_REF_LABEL_KEY: &str = "fwdi.ai/lora-adapter-ref";
 pub const STORAGE_CMEK_KEY_URI_LABEL_KEY: &str = "fwdi.ai/cmek-key-uri";
 
+pub const DGDR_API_VERSION_LABEL_KEY: &str = "fwdi.ai/dgdr-api-version";
+pub const DGDR_API_VERSION_V1BETA2: &str = "nvidia.com/v1beta2";
+pub const SLA_CLASS_LABEL_KEY: &str = "fwdi.ai/sla-class";
+pub const SLA_TTFT_MS_LABEL_KEY: &str = "fwdi.ai/sla-ttft-ms";
+pub const SLA_ITL_MS_LABEL_KEY: &str = "fwdi.ai/sla-itl-ms";
+pub const DRR_QUEUE_LABEL_KEY: &str = "fwdi.ai/drr-queue";
+pub const DRR_QUANTUM_LABEL_KEY: &str = "fwdi.ai/drr-quantum";
+pub const SERVING_TOPOLOGY_LABEL_KEY: &str = "fwdi.ai/serving-topology";
+pub const SESSION_AFFINITY_LABEL_KEY: &str = "fwdi.ai/session-affinity";
+pub const SESSION_AFFINITY_TTL_LABEL_KEY: &str = "fwdi.ai/session-affinity-ttl-seconds";
+pub const FAST_START_LABEL_KEY: &str = "fwdi.ai/fast-start";
+
 /// Reserved storage label keys stripped unconditionally from user `spec.labels`.
 /// Declarative storage policy is sent exclusively through the typed `storage` request field.
 pub const RESERVED_STORAGE_LABEL_KEYS: [&str; 4] = [
@@ -18,6 +30,21 @@ pub const RESERVED_STORAGE_LABEL_KEYS: [&str; 4] = [
     STORAGE_KV_OFFLOAD_TIER_LABEL_KEY,
     STORAGE_LORA_ADAPTER_REF_LABEL_KEY,
     STORAGE_CMEK_KEY_URI_LABEL_KEY,
+];
+
+/// Reserved serving-intent annotation keys stripped unconditionally from user `spec.labels`.
+/// These keys are compiled deterministically from typed CRD serving-intent fields only.
+pub const RESERVED_SERVING_INTENT_LABEL_KEYS: [&str; 10] = [
+    DGDR_API_VERSION_LABEL_KEY,
+    SLA_CLASS_LABEL_KEY,
+    SLA_TTFT_MS_LABEL_KEY,
+    SLA_ITL_MS_LABEL_KEY,
+    DRR_QUEUE_LABEL_KEY,
+    DRR_QUANTUM_LABEL_KEY,
+    SERVING_TOPOLOGY_LABEL_KEY,
+    SESSION_AFFINITY_LABEL_KEY,
+    SESSION_AFFINITY_TTL_LABEL_KEY,
+    FAST_START_LABEL_KEY,
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -184,6 +211,345 @@ pub struct ModelStorageSpec {
     pub cmek_key_uri: Option<String>,
 }
 
+pub const DEFAULT_SESSION_AFFINITY_TTL_SECONDS: u32 = 86_400;
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PlacementCloud {
+    /// Allow Forward Intelligence to place across any eligible cloud provider.
+    #[default]
+    Any,
+    /// Restrict placement to AWS serving cells.
+    Aws,
+    /// Restrict placement to GCP serving cells.
+    Gcp,
+    /// Restrict placement to Forward-owned dedicated hardware pools.
+    Owned,
+}
+
+impl PlacementCloud {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Any => "any",
+            Self::Aws => "aws",
+            Self::Gcp => "gcp",
+            Self::Owned => "owned",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ResidencyFence {
+    /// Unrestricted global placement across eligible cells.
+    #[default]
+    Global,
+    /// Strict European Union / EEA data residency fence.
+    EuStrict,
+    /// Strict United States data residency fence.
+    UsStrict,
+    /// Strict Brazil data residency fence.
+    BrStrict,
+    /// Strict Asia-Pacific data residency fence.
+    ApacStrict,
+    /// United Kingdom residency fence.
+    Uk,
+    /// Switzerland residency fence.
+    Ch,
+    /// Canada residency fence.
+    Ca,
+    /// Middle East residency fence.
+    Me,
+}
+
+impl ResidencyFence {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Global => "global",
+            Self::EuStrict => "eu_strict",
+            Self::UsStrict => "us_strict",
+            Self::BrStrict => "br_strict",
+            Self::ApacStrict => "apac_strict",
+            Self::Uk => "uk",
+            Self::Ch => "ch",
+            Self::Ca => "ca",
+            Self::Me => "me",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SovereignIsolationClass {
+    /// Standard multi-tenant or standard dedicated placement.
+    #[default]
+    Standard,
+    /// Dedicated cluster isolation class allowing opt-in idle capacity lending.
+    DedicatedP0a,
+    /// Strict sovereign isolation class (`spotAllowed=false`, `lendingLimit=0`, zero shared pools).
+    SovereignP0b,
+}
+
+impl SovereignIsolationClass {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::DedicatedP0a => "dedicated_p0a",
+            Self::SovereignP0b => "sovereign_p0b",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelPlacementSpec {
+    /// Optional preferred cloud provider (`any`, `aws`, `gcp`, `owned`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud: Option<PlacementCloud>,
+    /// Optional target cloud region (e.g. `us-west-2`, `europe-west4`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    /// Optional target serving cell identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell: Option<String>,
+    /// Optional data residency fence (`global`, `eu_strict`, `us_strict`, `br_strict`, `apac_strict`, `uk`, `ch`, `ca`, `me`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub residency_fence: Option<ResidencyFence>,
+    /// Optional sovereign isolation class (`standard`, `dedicated_p0a`, `sovereign_p0b`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sovereign_isolation_class: Option<SovereignIsolationClass>,
+    /// Optional explicit Spot capacity preference (`false` forbids Spot pools).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_spot: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ObjectiveMode {
+    /// Optimize for lowest request latency (TTFT / ITL).
+    Latency,
+    /// Optimize for highest aggregate token throughput per GPU.
+    Throughput,
+    /// Optimize for lowest total serving cost.
+    Cost,
+    /// Balanced latency, throughput, and cost profile.
+    #[default]
+    Balanced,
+    /// Multi-objective Pareto frontier optimization across ThroughputPerGPU and ThroughputPerUser.
+    Pareto,
+}
+
+impl ObjectiveMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Latency => "latency",
+            Self::Throughput => "throughput",
+            Self::Cost => "cost",
+            Self::Balanced => "balanced",
+            Self::Pareto => "pareto",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ParetoTarget {
+    /// Select the Pareto frontier point maximizing ThroughputPerGPU.
+    ThroughputPerGpu,
+    /// Select the Pareto frontier point maximizing ThroughputPerUser.
+    ThroughputPerUser,
+    /// Select the balanced knee point on the Pareto frontier.
+    BalancedFrontier,
+    /// Select the lowest cost-per-token point meeting SLA bounds on the Pareto frontier.
+    CostPerToken,
+}
+
+impl ParetoTarget {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ThroughputPerGpu => "throughput_per_gpu",
+            Self::ThroughputPerUser => "throughput_per_user",
+            Self::BalancedFrontier => "balanced_frontier",
+            Self::CostPerToken => "cost_per_token",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelObjectiveSpec {
+    /// Primary scheduling and sizing objective (`latency`, `throughput`, `cost`, `balanced`, `pareto`).
+    #[serde(default)]
+    pub mode: ObjectiveMode,
+    /// Optional Pareto target when `mode == pareto` (`throughput_per_gpu`, `throughput_per_user`, `balanced_frontier`, `cost_per_token`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pareto_target: Option<ParetoTarget>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SlaClass {
+    /// Highest-priority interactive serving class.
+    #[default]
+    InteractiveP0,
+    /// Evaluation and reinforcement-learning rollout serving class.
+    EvalsRlP1,
+    /// Asynchronous batch inference serving class.
+    BatchP2,
+    /// Background synthetic generation and flywheel backfill class.
+    FlywheelP3,
+}
+
+impl SlaClass {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InteractiveP0 => "interactive_p0",
+            Self::EvalsRlP1 => "evals_rl_p1",
+            Self::BatchP2 => "batch_p2",
+            Self::FlywheelP3 => "flywheel_p3",
+        }
+    }
+
+    pub const fn drr_queue(self) -> &'static str {
+        match self {
+            Self::InteractiveP0 => "P0_interactive",
+            Self::EvalsRlP1 => "P1_evals_rl",
+            Self::BatchP2 => "P2_batch",
+            Self::FlywheelP3 => "P3_flywheel",
+        }
+    }
+
+    pub const fn drr_quantum(self) -> u32 {
+        match self {
+            Self::InteractiveP0 => 4096,
+            Self::EvalsRlP1 => 2048,
+            Self::BatchP2 => 512,
+            Self::FlywheelP3 => 256,
+        }
+    }
+
+    pub const fn drr_priority(self) -> u8 {
+        match self {
+            Self::InteractiveP0 => 3,
+            Self::EvalsRlP1 => 2,
+            Self::BatchP2 => 1,
+            Self::FlywheelP3 => 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ServingSlaSpec {
+    /// Traffic fairness and priority class (`interactive_p0`, `evals_rl_p1`, `batch_p2`, `flywheel_p3`).
+    #[serde(default)]
+    pub class: SlaClass,
+    /// Optional Time-To-First-Token (TTFT) latency target in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttft_ms: Option<u32>,
+    /// Optional Inter-Token Latency (ITL) target in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub itl_ms: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ServingTopology {
+    /// Automatic topology selection based on workload profile and cell stability.
+    #[default]
+    Auto,
+    /// Colocated prefill and decode on unified worker replicas.
+    Aggregated,
+    /// Conditional prefill-decode disaggregation triggered by input length or queue load.
+    ConditionalDisagg,
+    /// Dedicated prefill and decode pools connected over KV transfer fabric.
+    DisaggregatedPd,
+    /// Decoupled encoder, prefill, and decode pools for multimodal workloads.
+    Epd,
+}
+
+impl ServingTopology {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Aggregated => "aggregated",
+            Self::ConditionalDisagg => "conditional_disagg",
+            Self::DisaggregatedPd => "disaggregated_pd",
+            Self::Epd => "epd",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionAffinityMode {
+    /// Soft session affinity defaulting to a 24-hour TTL with overload fallback.
+    #[default]
+    #[serde(rename = "soft_24h")]
+    Soft24h,
+    /// Disable session affinity routing.
+    None,
+}
+
+impl SessionAffinityMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Soft24h => "soft_24h",
+            Self::None => "none",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionAffinitySpec {
+    /// Session affinity routing mode (`soft_24h`, `none`).
+    #[serde(default)]
+    pub mode: SessionAffinityMode,
+    /// Optional affinity TTL in seconds (defaults to 86400 when `mode == soft_24h`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_seconds: Option<u32>,
+}
+
+impl SessionAffinitySpec {
+    /// Return the effective TTL in seconds (`None` when `mode == none`).
+    pub const fn effective_ttl_seconds(&self) -> Option<u32> {
+        match self.mode {
+            SessionAffinityMode::Soft24h => match self.ttl_seconds {
+                Some(ttl) => Some(ttl),
+                None => Some(DEFAULT_SESSION_AFFINITY_TTL_SECONDS),
+            },
+            SessionAffinityMode::None => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FastStartMode {
+    /// Peer-to-peer weight distribution and accelerated model loading.
+    #[serde(rename = "modelexpress")]
+    ModelExpress,
+    /// GPU memory residency service for rapid engine restarts.
+    Gms,
+    /// Checkpoint snapshot restore backed by local NVMe cache.
+    Snapshot,
+    /// Standard cold-start model loading without fast-start acceleration.
+    #[default]
+    None,
+}
+
+impl FastStartMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ModelExpress => "modelexpress",
+            Self::Gms => "gms",
+            Self::Snapshot => "snapshot",
+            Self::None => "none",
+        }
+    }
+}
+
 fn default_tier() -> String {
     "serverless".to_string()
 }
@@ -251,6 +617,24 @@ pub struct ModelDeploymentSpec {
     /// Optional declarative vendor-neutral storage and caching policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage: Option<ModelStorageSpec>,
+    /// Optional declarative multi-cloud placement, residency fence, and isolation policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<ModelPlacementSpec>,
+    /// Optional optimization objective (`latency`, `throughput`, `cost`, `balanced`, `pareto`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub objective: Option<ModelObjectiveSpec>,
+    /// Optional vendor-neutral SLA fairness class and TTFT/ITL latency targets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sla: Option<ServingSlaSpec>,
+    /// Optional vendor-neutral serving topology (`auto`, `aggregated`, `conditional_disagg`, `disaggregated_pd`, `epd`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serving_topology: Option<ServingTopology>,
+    /// Optional session affinity routing intent (`soft_24h`, `none`) and TTL override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_affinity: Option<SessionAffinitySpec>,
+    /// Optional fast-start model loading acceleration mode (`modelexpress`, `gms`, `snapshot`, `none`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_start: Option<FastStartMode>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -432,5 +816,366 @@ storage:
 
         assert_eq!(props["cmekKeyUri"]["type"], "string");
         assert_eq!(props["cmekKeyUri"]["nullable"], true);
+    }
+
+    #[test]
+    fn legacy_model_deployment_spec_deserializes_with_all_new_optional_fields_none_and_omitted() {
+        let legacy_yaml = r#"
+connectionRef: legacy-conn
+name: qwen-legacy
+modelId: open/qwen3.8-flash
+tier: dedicated
+gpuCount: 4
+tensorParallelSize: 4
+maxModelLen: 32768
+minReplicas: 1
+maxReplicas: 4
+labels:
+  team: inference
+"#;
+        let spec: ModelDeploymentSpec = serde_yaml::from_str(legacy_yaml).unwrap();
+        assert_eq!(spec.placement, None);
+        assert_eq!(spec.objective, None);
+        assert_eq!(spec.sla, None);
+        assert_eq!(spec.serving_topology, None);
+        assert_eq!(spec.session_affinity, None);
+        assert_eq!(spec.fast_start, None);
+
+        let serialized = serde_json::to_value(&spec).unwrap();
+        for omitted in [
+            "storage",
+            "placement",
+            "objective",
+            "sla",
+            "servingTopology",
+            "sessionAffinity",
+            "fastStart",
+        ] {
+            assert!(
+                serialized.get(omitted).is_none(),
+                "legacy CR serialization must omit unset field {omitted}"
+            );
+        }
+    }
+
+    #[test]
+    fn model_deployment_spec_round_trips_placement_objective_and_serving_intents() {
+        let yaml = r#"
+connectionRef: prod-conn
+name: qwen-v014
+modelId: open/qwen3.8-flash
+tier: dedicated
+gpuCount: 8
+tensorParallelSize: 8
+placement:
+  cloud: aws
+  region: us-west-2
+  cell: fwdi-usw2-prod
+  residencyFence: us_strict
+  sovereignIsolationClass: dedicated_p0a
+  allowSpot: false
+objective:
+  mode: pareto
+  paretoTarget: throughput_per_gpu
+sla:
+  class: interactive_p0
+  ttftMs: 200
+  itlMs: 30
+servingTopology: conditional_disagg
+sessionAffinity:
+  mode: soft_24h
+  ttlSeconds: 43200
+fastStart: modelexpress
+"#;
+        let spec: ModelDeploymentSpec = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(
+            spec.placement,
+            Some(ModelPlacementSpec {
+                cloud: Some(PlacementCloud::Aws),
+                region: Some("us-west-2".to_string()),
+                cell: Some("fwdi-usw2-prod".to_string()),
+                residency_fence: Some(ResidencyFence::UsStrict),
+                sovereign_isolation_class: Some(SovereignIsolationClass::DedicatedP0a),
+                allow_spot: Some(false),
+            })
+        );
+        assert_eq!(
+            spec.objective,
+            Some(ModelObjectiveSpec {
+                mode: ObjectiveMode::Pareto,
+                pareto_target: Some(ParetoTarget::ThroughputPerGpu),
+            })
+        );
+        assert_eq!(
+            spec.sla,
+            Some(ServingSlaSpec {
+                class: SlaClass::InteractiveP0,
+                ttft_ms: Some(200),
+                itl_ms: Some(30),
+            })
+        );
+        assert_eq!(
+            spec.serving_topology,
+            Some(ServingTopology::ConditionalDisagg)
+        );
+        assert_eq!(
+            spec.session_affinity,
+            Some(SessionAffinitySpec {
+                mode: SessionAffinityMode::Soft24h,
+                ttl_seconds: Some(43_200),
+            })
+        );
+        assert_eq!(spec.fast_start, Some(FastStartMode::ModelExpress));
+
+        let serialized = serde_json::to_value(&spec).unwrap();
+        let reparsed: ModelDeploymentSpec = serde_json::from_value(serialized.clone()).unwrap();
+        assert_eq!(reparsed.placement, spec.placement);
+        assert_eq!(reparsed.objective, spec.objective);
+        assert_eq!(reparsed.sla, spec.sla);
+        assert_eq!(reparsed.serving_topology, spec.serving_topology);
+        assert_eq!(reparsed.session_affinity, spec.session_affinity);
+        assert_eq!(reparsed.fast_start, spec.fast_start);
+        assert_eq!(serialized["servingTopology"], "conditional_disagg");
+        assert_eq!(serialized["fastStart"], "modelexpress");
+    }
+
+    fn assert_no_non_structural_combinators(value: &serde_json::Value, path: &str) {
+        if let Some(obj) = value.as_object() {
+            for forbidden in ["oneOf", "anyOf", "allOf"] {
+                assert!(
+                    !obj.contains_key(forbidden),
+                    "CRD OpenAPI v3 schema must stay Kubernetes-structural (found {forbidden} at {path})"
+                );
+            }
+            for (k, v) in obj {
+                assert_no_non_structural_combinators(v, &format!("{path}.{k}"));
+            }
+        } else if let Some(arr) = value.as_array() {
+            for (idx, item) in arr.iter().enumerate() {
+                assert_no_non_structural_combinators(item, &format!("{path}[{idx}]"));
+            }
+        }
+    }
+
+    #[test]
+    fn model_deployment_crd_schema_emits_structural_placement_objective_and_intent_contracts() {
+        let crd = serde_json::to_value(ModelDeployment::crd()).unwrap();
+        let open_api = &crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"];
+        assert_no_non_structural_combinators(open_api, "openAPIV3Schema");
+
+        let spec_schema = &open_api["properties"]["spec"];
+        let required: BTreeSet<&str> = spec_schema["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        for optional_field in [
+            "storage",
+            "placement",
+            "objective",
+            "sla",
+            "servingTopology",
+            "sessionAffinity",
+            "fastStart",
+        ] {
+            assert!(
+                !required.contains(optional_field),
+                "optional field {optional_field} must not be required in CRD schema"
+            );
+        }
+
+        let props = spec_schema["properties"].as_object().unwrap();
+        assert_eq!(
+            props["servingTopology"]["enum"],
+            serde_json::json!([
+                "auto",
+                "aggregated",
+                "conditional_disagg",
+                "disaggregated_pd",
+                "epd"
+            ])
+        );
+        assert_eq!(
+            props["fastStart"]["enum"],
+            serde_json::json!(["modelexpress", "gms", "snapshot", "none"])
+        );
+        assert_eq!(
+            props["sla"]["properties"]["class"]["enum"],
+            serde_json::json!(["interactive_p0", "evals_rl_p1", "batch_p2", "flywheel_p3"])
+        );
+        assert_eq!(
+            props["sessionAffinity"]["properties"]["mode"]["enum"],
+            serde_json::json!(["soft_24h", "none"])
+        );
+        assert_eq!(
+            props["objective"]["properties"]["mode"]["enum"],
+            serde_json::json!(["latency", "throughput", "cost", "balanced", "pareto"])
+        );
+        assert_eq!(
+            props["placement"]["properties"]["residencyFence"]["enum"],
+            serde_json::json!([
+                "global",
+                "eu_strict",
+                "us_strict",
+                "br_strict",
+                "apac_strict",
+                "uk",
+                "ch",
+                "ca",
+                "me"
+            ])
+        );
+        assert_eq!(
+            props["placement"]["properties"]["sovereignIsolationClass"]["enum"],
+            serde_json::json!(["standard", "dedicated_p0a", "sovereign_p0b"])
+        );
+    }
+
+    #[test]
+    fn placement_objective_and_serving_intent_enums_round_trip_and_reject_unknown_values() {
+        for (val, expected) in [
+            (PlacementCloud::Any, "any"),
+            (PlacementCloud::Aws, "aws"),
+            (PlacementCloud::Gcp, "gcp"),
+            (PlacementCloud::Owned, "owned"),
+        ] {
+            assert_eq!(val.as_str(), expected);
+            let enc = serde_json::to_string(&val).unwrap();
+            assert_eq!(enc, format!("\"{expected}\""));
+            assert_eq!(serde_json::from_str::<PlacementCloud>(&enc).unwrap(), val);
+        }
+
+        for (val, expected) in [
+            (ResidencyFence::Global, "global"),
+            (ResidencyFence::EuStrict, "eu_strict"),
+            (ResidencyFence::UsStrict, "us_strict"),
+            (ResidencyFence::BrStrict, "br_strict"),
+            (ResidencyFence::ApacStrict, "apac_strict"),
+            (ResidencyFence::Uk, "uk"),
+            (ResidencyFence::Ch, "ch"),
+            (ResidencyFence::Ca, "ca"),
+            (ResidencyFence::Me, "me"),
+        ] {
+            assert_eq!(val.as_str(), expected);
+            let enc = serde_json::to_string(&val).unwrap();
+            assert_eq!(enc, format!("\"{expected}\""));
+            assert_eq!(serde_json::from_str::<ResidencyFence>(&enc).unwrap(), val);
+        }
+
+        for (val, expected) in [
+            (SovereignIsolationClass::Standard, "standard"),
+            (SovereignIsolationClass::DedicatedP0a, "dedicated_p0a"),
+            (SovereignIsolationClass::SovereignP0b, "sovereign_p0b"),
+        ] {
+            assert_eq!(val.as_str(), expected);
+            let enc = serde_json::to_string(&val).unwrap();
+            assert_eq!(enc, format!("\"{expected}\""));
+            assert_eq!(
+                serde_json::from_str::<SovereignIsolationClass>(&enc).unwrap(),
+                val
+            );
+        }
+
+        for (val, expected) in [
+            (ObjectiveMode::Latency, "latency"),
+            (ObjectiveMode::Throughput, "throughput"),
+            (ObjectiveMode::Cost, "cost"),
+            (ObjectiveMode::Balanced, "balanced"),
+            (ObjectiveMode::Pareto, "pareto"),
+        ] {
+            assert_eq!(val.as_str(), expected);
+            let enc = serde_json::to_string(&val).unwrap();
+            assert_eq!(enc, format!("\"{expected}\""));
+            assert_eq!(serde_json::from_str::<ObjectiveMode>(&enc).unwrap(), val);
+        }
+
+        for (val, expected) in [
+            (ParetoTarget::ThroughputPerGpu, "throughput_per_gpu"),
+            (ParetoTarget::ThroughputPerUser, "throughput_per_user"),
+            (ParetoTarget::BalancedFrontier, "balanced_frontier"),
+            (ParetoTarget::CostPerToken, "cost_per_token"),
+        ] {
+            assert_eq!(val.as_str(), expected);
+            let enc = serde_json::to_string(&val).unwrap();
+            assert_eq!(enc, format!("\"{expected}\""));
+            assert_eq!(serde_json::from_str::<ParetoTarget>(&enc).unwrap(), val);
+        }
+
+        for (val, expected) in [
+            (SlaClass::InteractiveP0, "interactive_p0"),
+            (SlaClass::EvalsRlP1, "evals_rl_p1"),
+            (SlaClass::BatchP2, "batch_p2"),
+            (SlaClass::FlywheelP3, "flywheel_p3"),
+        ] {
+            assert_eq!(val.as_str(), expected);
+            let enc = serde_json::to_string(&val).unwrap();
+            assert_eq!(enc, format!("\"{expected}\""));
+            assert_eq!(serde_json::from_str::<SlaClass>(&enc).unwrap(), val);
+        }
+
+        for (val, expected) in [
+            (ServingTopology::Auto, "auto"),
+            (ServingTopology::Aggregated, "aggregated"),
+            (ServingTopology::ConditionalDisagg, "conditional_disagg"),
+            (ServingTopology::DisaggregatedPd, "disaggregated_pd"),
+            (ServingTopology::Epd, "epd"),
+        ] {
+            assert_eq!(val.as_str(), expected);
+            let enc = serde_json::to_string(&val).unwrap();
+            assert_eq!(enc, format!("\"{expected}\""));
+            assert_eq!(serde_json::from_str::<ServingTopology>(&enc).unwrap(), val);
+        }
+
+        for (val, expected) in [
+            (SessionAffinityMode::Soft24h, "soft_24h"),
+            (SessionAffinityMode::None, "none"),
+        ] {
+            assert_eq!(val.as_str(), expected);
+            let enc = serde_json::to_string(&val).unwrap();
+            assert_eq!(enc, format!("\"{expected}\""));
+            assert_eq!(
+                serde_json::from_str::<SessionAffinityMode>(&enc).unwrap(),
+                val
+            );
+        }
+
+        for (val, expected) in [
+            (FastStartMode::ModelExpress, "modelexpress"),
+            (FastStartMode::Gms, "gms"),
+            (FastStartMode::Snapshot, "snapshot"),
+            (FastStartMode::None, "none"),
+        ] {
+            assert_eq!(val.as_str(), expected);
+            let enc = serde_json::to_string(&val).unwrap();
+            assert_eq!(enc, format!("\"{expected}\""));
+            assert_eq!(serde_json::from_str::<FastStartMode>(&enc).unwrap(), val);
+        }
+
+        assert_eq!(
+            serde_json::from_str::<SessionAffinitySpec>("{}")
+                .unwrap()
+                .effective_ttl_seconds(),
+            Some(86_400)
+        );
+        assert_eq!(
+            serde_json::from_str::<ModelObjectiveSpec>("{}")
+                .unwrap()
+                .mode,
+            ObjectiveMode::Balanced
+        );
+        assert_eq!(
+            serde_json::from_str::<ServingSlaSpec>("{}").unwrap().class,
+            SlaClass::InteractiveP0
+        );
+
+        assert!(serde_json::from_str::<PlacementCloud>("\"azure\"").is_err());
+        assert!(serde_json::from_str::<ResidencyFence>("\"mars\"").is_err());
+        assert!(serde_json::from_str::<SovereignIsolationClass>("\"p0c\"").is_err());
+        assert!(serde_json::from_str::<ObjectiveMode>("\"magic\"").is_err());
+        assert!(serde_json::from_str::<SlaClass>("\"p9\"").is_err());
+        assert!(serde_json::from_str::<ServingTopology>("\"mesh\"").is_err());
+        assert!(serde_json::from_str::<SessionAffinityMode>("\"soft24h\"").is_err());
+        assert!(serde_json::from_str::<FastStartMode>("\"warm\"").is_err());
     }
 }
