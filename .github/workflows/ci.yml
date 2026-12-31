@@ -25,6 +25,36 @@ jobs:
       - uses: azure/setup-helm@v4
       - run: bash scripts/scan-chart-leaks.sh
 
+  container-smoke:
+    name: Native Multi-Arch Container Smoke (${{ matrix.platform }})
+    needs: check
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-latest
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build native ${{ matrix.platform }} distroless image
+        run: |
+          docker build -t "fwdi-deployments-operator:smoke-${{ matrix.arch }}" .
+      - name: Verify native binary executes cleanly under distroless non-root read-only rootfs
+        run: |
+          set -euo pipefail
+          docker run --rm --read-only --user 65532:65532 --cap-drop ALL \
+            "fwdi-deployments-operator:smoke-${{ matrix.arch }}" --print-crds > /tmp/smoke-crds.yaml
+          grep -q 'name: modeldeployments.forward.fwdi.ai' /tmp/smoke-crds.yaml
+          grep -q 'name: forwardconnections.forward.fwdi.ai' /tmp/smoke-crds.yaml
+
   dual-cluster-proof:
     name: Lifecycle Proof (${{ matrix.cluster_kind }}, namespacedOnly=${{ matrix.namespaced_only }})
     needs: check
