@@ -69,6 +69,13 @@ serviceMonitor:
   scrapeTimeout: 10s
   labels: {}
 
+# Datadog Unified Service Tagging (UST) labels, env vars, and JSON log autodiscovery annotation.
+datadog:
+  enabled: true
+  service: "fwdi-deployments-operator"
+  env: "prod"
+  version: ""
+
 # Optional pod scheduling & lifecycle overrides for tainted system or ARM64 node pools.
 podAnnotations: {}
 nodeSelector: {}
