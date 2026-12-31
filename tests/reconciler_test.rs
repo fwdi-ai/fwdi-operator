@@ -1067,3 +1067,74 @@ async fn reconciler_delete_refreshes_stale_etag_and_never_swallows_lookup_errors
     assert!(st.deleted);
     assert_eq!(st.seen_if_match, vec!["\"etag_fresh_v9\"".to_string()]);
 }
+
+#[test]
+fn helm_chart_deployment_includes_datadog_ust_labels_env_and_json_log_annotation() {
+    let values_yaml = include_str!("../charts/fwdi-deployments-operator/values.yaml");
+    let values: serde_json::Value = serde_yaml::from_str(values_yaml).expect("valid values.yaml");
+    assert_eq!(values["datadog"]["enabled"], serde_json::json!(true));
+    assert_eq!(
+        values["datadog"]["service"],
+        serde_json::json!("fwdi-deployments-operator")
+    );
+    assert_eq!(values["datadog"]["env"], serde_json::json!("prod"));
+
+    let chart_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("charts")
+        .join("fwdi-deployments-operator");
+    let output = match std::process::Command::new("helm")
+        .args(["template", "fwdi-op"])
+        .arg(&chart_dir)
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) => panic!("failed invoking helm template: {err}"),
+    };
+    assert!(
+        output.status.success(),
+        "helm template failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let rendered = String::from_utf8(output.stdout).expect("utf-8 helm output");
+    let mut deploy: Option<serde_json::Value> = None;
+    for doc in serde_yaml::Deserializer::from_str(&rendered) {
+        let val = serde_json::Value::deserialize(doc).expect("valid YAML doc");
+        if val.get("kind").and_then(|v| v.as_str()) == Some("Deployment") {
+            deploy = Some(val);
+            break;
+        }
+    }
+    let dep = deploy.expect("rendered Deployment");
+    let pod_meta = &dep["spec"]["template"]["metadata"];
+    assert_eq!(
+        pod_meta["labels"]["tags.datadoghq.com/service"],
+        serde_json::json!("fwdi-deployments-operator")
+    );
+    assert_eq!(
+        pod_meta["labels"]["tags.datadoghq.com/env"],
+        serde_json::json!("prod")
+    );
+    assert!(
+        pod_meta["labels"]["tags.datadoghq.com/version"]
+            .as_str()
+            .is_some_and(|v| !v.is_empty())
+    );
+    assert_eq!(
+        pod_meta["annotations"]["ad.datadoghq.com/operator.logs"],
+        serde_json::json!(r#"[{"source":"rust","service":"fwdi-deployments-operator"}]"#)
+    );
+    let env_list = dep["spec"]["template"]["spec"]["containers"][0]["env"]
+        .as_array()
+        .expect("container env list");
+    let env_val = |name: &str| {
+        env_list
+            .iter()
+            .find(|e| e.get("name").and_then(|v| v.as_str()) == Some(name))
+            .and_then(|e| e.get("value"))
+            .and_then(|v| v.as_str())
+    };
+    assert_eq!(env_val("DD_SERVICE"), Some("fwdi-deployments-operator"));
+    assert_eq!(env_val("DD_ENV"), Some("prod"));
+    assert!(env_val("DD_VERSION").is_some_and(|v| !v.is_empty()));
+}
