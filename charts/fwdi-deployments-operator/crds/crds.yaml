@@ -8,7 +8,6 @@ metadata:
 spec:
   group: forward.fwdi.ai
   names:
-    categories: []
     kind: ForwardConnection
     plural: forwardconnections
     shortNames:
@@ -16,8 +15,7 @@ spec:
     singular: forwardconnection
   scope: Namespaced
   versions:
-  - additionalPrinterColumns: []
-    name: v1alpha1
+  - name: v1alpha1
     schema:
       openAPIV3Schema:
         description: Auto-generated derived type for ForwardConnectionSpec via `CustomResource`
@@ -124,7 +122,6 @@ metadata:
 spec:
   group: forward.fwdi.ai
   names:
-    categories: []
     kind: ModelDeployment
     plural: modeldeployments
     shortNames:
@@ -206,6 +203,36 @@ spec:
                 default: false
                 description: When true, reconciliation pauses without mutating the remote deployment.
                 type: boolean
+              storage:
+                description: Optional declarative vendor-neutral storage and caching policy.
+                nullable: true
+                properties:
+                  cmekKeyUri:
+                    description: Optional customer-managed encryption key (CMEK) URI for model artifacts and caches.
+                    nullable: true
+                    type: string
+                  kvOffloadTier:
+                    default: auto
+                    description: Desired vendor-neutral KV-cache offload tier (`auto`, `none`, `extreme`).
+                    enum:
+                    - auto
+                    - none
+                    - extreme
+                    type: string
+                  loraAdapterRef:
+                    description: Optional LoRA adapter artifact reference to mount alongside the base model.
+                    nullable: true
+                    type: string
+                  weightCacheTier:
+                    default: auto
+                    description: Desired vendor-neutral weight cache tier (`auto`, `standard`, `performance`, `extreme`).
+                    enum:
+                    - auto
+                    - standard
+                    - performance
+                    - extreme
+                    type: string
+                type: object
               tensorParallelSize:
                 default: 1
                 description: Tensor-parallel degree.
