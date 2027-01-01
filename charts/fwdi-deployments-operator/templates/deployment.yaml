@@ -2,6 +2,15 @@
 {{- if and .Values.rbac.namespacedOnly (empty $effectiveWatchNs) -}}
   {{- $effectiveWatchNs = .Release.Namespace -}}
 {{- end -}}
+{{- $dd := .Values.datadog | default dict -}}
+{{- $ddEnabled := true -}}
+{{- if hasKey $dd "enabled" -}}
+  {{- $ddEnabled = $dd.enabled -}}
+{{- end -}}
+{{- $ddService := ($dd.service | default "fwdi-deployments-operator") | toString -}}
+{{- $ddEnv := ($dd.env | default "prod") | toString -}}
+{{- $ddVersion := ($dd.version | default .Chart.AppVersion) | toString -}}
+{{- $podAnnotations := .Values.podAnnotations | default dict -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -11,6 +20,11 @@ metadata:
     app.kubernetes.io/name: fwdi-deployments-operator
     app.kubernetes.io/instance: {{ .Release.Name }}
     app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+    {{- if $ddEnabled }}
+    tags.datadoghq.com/service: {{ $ddService | quote }}
+    tags.datadoghq.com/env: {{ $ddEnv | quote }}
+    tags.datadoghq.com/version: {{ $ddVersion | quote }}
+    {{- end }}
 spec:
   replicas: {{ .Values.replicaCount }}
   selector:
@@ -23,9 +37,19 @@ spec:
         app.kubernetes.io/name: fwdi-deployments-operator
         app.kubernetes.io/instance: {{ .Release.Name }}
         app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
-      {{- with .Values.podAnnotations }}
+        {{- if $ddEnabled }}
+        tags.datadoghq.com/service: {{ $ddService | quote }}
+        tags.datadoghq.com/env: {{ $ddEnv | quote }}
+        tags.datadoghq.com/version: {{ $ddVersion | quote }}
+        {{- end }}
+      {{- if or $ddEnabled (gt (len $podAnnotations) 0) }}
       annotations:
+        {{- if and $ddEnabled (not (hasKey $podAnnotations "ad.datadoghq.com/operator.logs")) }}
+        ad.datadoghq.com/operator.logs: {{ printf "[{\"source\":\"rust\",\"service\":%q}]" $ddService | quote }}
+        {{- end }}
+        {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
+        {{- end }}
       {{- end }}
     spec:
       terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
@@ -65,6 +89,14 @@ spec:
               value: {{ $effectiveWatchNs | quote }}
             - name: FWDI_OPERATOR_BIND
               value: "0.0.0.0:{{ .Values.service.port }}"
+            {{- if $ddEnabled }}
+            - name: DD_SERVICE
+              value: {{ $ddService | quote }}
+            - name: DD_ENV
+              value: {{ $ddEnv | quote }}
+            - name: DD_VERSION
+              value: {{ $ddVersion | quote }}
+            {{- end }}
             {{- if .Values.proxy.httpProxy }}
             - name: HTTP_PROXY
               value: {{ .Values.proxy.httpProxy | quote }}

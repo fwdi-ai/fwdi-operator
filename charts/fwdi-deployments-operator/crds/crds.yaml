@@ -163,6 +163,15 @@ spec:
                 - Retain
                 - Delete
                 type: string
+              fastStart:
+                description: Optional fast-start model loading acceleration mode (`modelexpress`, `gms`, `snapshot`, `none`).
+                enum:
+                - modelexpress
+                - gms
+                - snapshot
+                - none
+                nullable: true
+                type: string
               gpuCount:
                 default: 1
                 description: Number of GPUs per replica.
@@ -199,10 +208,136 @@ spec:
               name:
                 description: Human-readable Forward deployment name.
                 type: string
+              objective:
+                description: Optional optimization objective (`latency`, `throughput`, `cost`, `balanced`, `pareto`).
+                nullable: true
+                properties:
+                  mode:
+                    default: balanced
+                    description: Primary scheduling and sizing objective (`latency`, `throughput`, `cost`, `balanced`, `pareto`).
+                    enum:
+                    - latency
+                    - throughput
+                    - cost
+                    - balanced
+                    - pareto
+                    type: string
+                  paretoTarget:
+                    description: Optional Pareto target when `mode == pareto` (`throughput_per_gpu`, `throughput_per_user`, `balanced_frontier`, `cost_per_token`).
+                    enum:
+                    - throughput_per_gpu
+                    - throughput_per_user
+                    - balanced_frontier
+                    - cost_per_token
+                    nullable: true
+                    type: string
+                type: object
               paused:
                 default: false
                 description: When true, reconciliation pauses without mutating the remote deployment.
                 type: boolean
+              placement:
+                description: Optional declarative multi-cloud placement, residency fence, and isolation policy.
+                nullable: true
+                properties:
+                  allowSpot:
+                    description: Optional explicit Spot capacity preference (`false` forbids Spot pools).
+                    nullable: true
+                    type: boolean
+                  cell:
+                    description: Optional target serving cell identifier.
+                    nullable: true
+                    type: string
+                  cloud:
+                    description: Optional preferred cloud provider (`any`, `aws`, `gcp`, `owned`).
+                    enum:
+                    - any
+                    - aws
+                    - gcp
+                    - owned
+                    nullable: true
+                    type: string
+                  region:
+                    description: Optional target cloud region (e.g. `us-west-2`, `europe-west4`).
+                    nullable: true
+                    type: string
+                  residencyFence:
+                    description: Optional data residency fence (`global`, `eu_strict`, `us_strict`, `br_strict`, `apac_strict`, `uk`, `ch`, `ca`, `me`).
+                    enum:
+                    - global
+                    - eu_strict
+                    - us_strict
+                    - br_strict
+                    - apac_strict
+                    - uk
+                    - ch
+                    - ca
+                    - me
+                    nullable: true
+                    type: string
+                  sovereignIsolationClass:
+                    description: Optional sovereign isolation class (`standard`, `dedicated_p0a`, `sovereign_p0b`).
+                    enum:
+                    - standard
+                    - dedicated_p0a
+                    - sovereign_p0b
+                    nullable: true
+                    type: string
+                type: object
+              servingTopology:
+                description: Optional vendor-neutral serving topology (`auto`, `aggregated`, `conditional_disagg`, `disaggregated_pd`, `epd`).
+                enum:
+                - auto
+                - aggregated
+                - conditional_disagg
+                - disaggregated_pd
+                - epd
+                nullable: true
+                type: string
+              sessionAffinity:
+                description: Optional session affinity routing intent (`soft_24h`, `none`) and TTL override.
+                nullable: true
+                properties:
+                  mode:
+                    default: soft_24h
+                    description: Session affinity routing mode (`soft_24h`, `none`).
+                    enum:
+                    - soft_24h
+                    - none
+                    type: string
+                  ttlSeconds:
+                    description: Optional affinity TTL in seconds (defaults to 86400 when `mode == soft_24h`).
+                    format: uint32
+                    minimum: 0.0
+                    nullable: true
+                    type: integer
+                type: object
+              sla:
+                description: Optional vendor-neutral SLA fairness class and TTFT/ITL latency targets.
+                nullable: true
+                properties:
+                  class:
+                    default: interactive_p0
+                    description: Traffic fairness and priority class (`interactive_p0`, `evals_rl_p1`, `batch_p2`, `flywheel_p3`).
+                    enum:
+                    - interactive_p0
+                    - evals_rl_p1
+                    - batch_p2
+                    - flywheel_p3
+                    type: string
+                  itlMs:
+                    description: Optional Inter-Token Latency (ITL) target in milliseconds.
+                    format: uint32
+                    minimum: 0.0
+                    nullable: true
+                    type: integer
+                  ttftMs:
+                    description: Optional Time-To-First-Token (TTFT) latency target in milliseconds.
+                    format: uint32
+                    minimum: 0.0
+                    nullable: true
+                    type: integer
+                type: object
               storage:
                 description: Optional declarative vendor-neutral storage and caching policy.
                 nullable: true
@@ -302,4 +437,3 @@ spec:
     storage: true
     subresources:
       status: {}
-

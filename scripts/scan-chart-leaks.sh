@@ -16,13 +16,31 @@ helm template fwdi-op "$CHART_DIR" \
   --set proxy.httpsProxy=http://proxy.corp.internal:3128 \
   --set customCa.configMapName=corp-ca-bundle \
   --set serviceMonitor.enabled=true \
+  --set datadog.env=test \
   > "$TMP_DIR/rendered-enterprise.yaml"
+helm template fwdi-op "$CHART_DIR" \
+  --set datadog.enabled=false \
+  > "$TMP_DIR/rendered-no-dd.yaml"
 
 # Assert security invariants on rendered templates.
 grep -q 'runAsNonRoot: true' "$TMP_DIR/rendered-cluster.yaml"
 grep -q 'runAsUser: 65532' "$TMP_DIR/rendered-cluster.yaml"
 grep -q 'readOnlyRootFilesystem: true' "$TMP_DIR/rendered-cluster.yaml"
 grep -q 'allowPrivilegeEscalation: false' "$TMP_DIR/rendered-cluster.yaml"
+
+# Assert Datadog Unified Service Tagging labels, env vars, and JSON log autodiscovery annotation.
+grep -q 'tags.datadoghq.com/service: "fwdi-deployments-operator"' "$TMP_DIR/rendered-cluster.yaml"
+grep -q 'tags.datadoghq.com/env: "prod"' "$TMP_DIR/rendered-cluster.yaml"
+grep -q 'tags.datadoghq.com/version: "' "$TMP_DIR/rendered-cluster.yaml"
+grep -q 'ad.datadoghq.com/operator.logs:' "$TMP_DIR/rendered-cluster.yaml"
+grep -q 'name: DD_SERVICE' "$TMP_DIR/rendered-cluster.yaml"
+grep -q 'name: DD_ENV' "$TMP_DIR/rendered-cluster.yaml"
+grep -q 'name: DD_VERSION' "$TMP_DIR/rendered-cluster.yaml"
+grep -q 'tags.datadoghq.com/env: "test"' "$TMP_DIR/rendered-enterprise.yaml"
+if grep -qE 'tags\.datadoghq\.com/|ad\.datadoghq\.com/operator\.logs|DD_SERVICE' "$TMP_DIR/rendered-no-dd.yaml"; then
+  echo "ERROR: datadog.enabled=false must omit Datadog UST labels, env vars, and log annotations" >&2
+  exit 1
+fi
 if grep -qi 'cluster-admin' "$TMP_DIR/rendered-cluster.yaml" "$TMP_DIR/rendered-enterprise.yaml"; then
   echo "ERROR: chart must never reference cluster-admin" >&2
   exit 1
