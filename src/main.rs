@@ -1,4 +1,5 @@
 use futures::StreamExt;
+use fwdi_deployments_operator::connection::build_forward_client_config;
 use fwdi_deployments_operator::crd::{
     Condition, ConnectionAuthMode, DeletionPolicy, FINALIZER_NAME, ForwardConnection,
     ModelDeployment, ModelDeploymentStatus,
@@ -12,7 +13,6 @@ use kube::runtime::controller::{Action, Controller};
 use kube::runtime::finalizer::{Event as FinalizerEvent, finalizer};
 use kube::runtime::watcher::Config as WatcherConfig;
 use kube::{Client, CustomResourceExt, ResourceExt};
-use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -20,7 +20,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tracing::{error, info, warn};
 
-const ALLOWED_PROJECTED_TOKEN_PREFIX: &str = "/var/run/secrets/fwdi.ai";
 const PROBE_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, thiserror::Error)]
@@ -81,52 +80,6 @@ struct Context {
     metrics: Arc<OperatorMetrics>,
 }
 
-/// Validate that a `ForwardConnection.spec.projectedTokenPath` stays strictly inside the
-/// operator's dedicated Forward OIDC projected token mount (`/var/run/secrets/fwdi.ai/`),
-/// preventing multi-tenant CRs from reading the operator's own Kubernetes API ServiceAccount
-/// token (`/var/run/secrets/kubernetes.io/serviceaccount/token`) or arbitrary files.
-fn validate_projected_token_path(raw: &str) -> Result<PathBuf, OperatorError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(OperatorError::Config(
-            "projectedTokenPath must not be empty".to_string(),
-        ));
-    }
-    let path = Path::new(trimmed);
-    if !path.is_absolute() {
-        return Err(OperatorError::Config(format!(
-            "projectedTokenPath must be an absolute path under {ALLOWED_PROJECTED_TOKEN_PREFIX}/"
-        )));
-    }
-    if trimmed.split('/').any(|seg| seg == "." || seg == "..")
-        || path
-            .components()
-            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
-    {
-        return Err(OperatorError::Config(
-            "projectedTokenPath must not contain relative path components ('.' or '..')"
-                .to_string(),
-        ));
-    }
-    let allowed_root = Path::new(ALLOWED_PROJECTED_TOKEN_PREFIX);
-    if !path.starts_with(allowed_root) || path == allowed_root {
-        return Err(OperatorError::Config(format!(
-            "projectedTokenPath must reside under {ALLOWED_PROJECTED_TOKEN_PREFIX}/"
-        )));
-    }
-    Ok(path.to_path_buf())
-}
-
-fn validate_https_endpoint(field: &str, url: &str) -> Result<String, OperatorError> {
-    let trimmed = url.trim();
-    if !trimmed.starts_with("https://") || trimmed.len() <= "https://".len() {
-        return Err(OperatorError::Config(format!(
-            "ForwardConnection.spec.{field} must be a valid https:// URL"
-        )));
-    }
-    Ok(trimmed.to_string())
-}
-
 async fn resolve_forward_client(
     kube: &Client,
     namespace: &str,
@@ -136,25 +89,8 @@ async fn resolve_forward_client(
     let conn = conns.get(conn_name).await?;
     let spec = &conn.spec;
 
-    let client_id = spec.client_id.trim();
-    if client_id.is_empty() {
-        return Err(OperatorError::Config(
-            "ForwardConnection.spec.clientId must not be empty".to_string(),
-        ));
-    }
-    let grid_url = validate_https_endpoint("gridUrl", &spec.grid_url)?;
-    let auth_url = validate_https_endpoint("authUrl", &spec.auth_url)?;
-
-    let auth = match spec.auth_mode {
-        ConnectionAuthMode::KeylessKubernetesOidc => {
-            let token_path = validate_projected_token_path(&spec.projected_token_path)?;
-            fwdi_client::AuthMode::FederatedOidc {
-                client_id: client_id.to_string(),
-                provider: fwdi_client::OidcProvider::Kubernetes { token_path },
-                auth_url: auth_url.clone(),
-                scopes: spec.scopes.clone(),
-            }
-        }
+    let resolved_secret = match spec.auth_mode {
+        ConnectionAuthMode::KeylessKubernetesOidc => None,
         ConnectionAuthMode::ClientSecretRef => {
             let sref = spec.client_secret_ref.as_ref().ok_or_else(|| {
                 OperatorError::Config(
@@ -179,23 +115,13 @@ async fn resolve_forward_client(
                     sref.name, sref.key
                 )));
             }
-            fwdi_client::AuthMode::ClientCredentials {
-                client_id: client_id.to_string(),
-                client_secret: trimmed_secret.to_string(),
-                auth_url: auth_url.clone(),
-                scopes: spec.scopes.clone(),
-            }
+            Some(trimmed_secret.to_string())
         }
     };
 
-    fwdi_client::ForwardClient::new(fwdi_client::ForwardClientConfig {
-        grid_base_url: grid_url,
-        auth_url,
-        org_id: spec.org_id.clone(),
-        auth,
-        ..Default::default()
-    })
-    .map_err(|e| OperatorError::Config(e.to_string()))
+    let cfg = build_forward_client_config(spec, resolved_secret.as_deref())
+        .map_err(|e| OperatorError::Config(e.to_string()))?;
+    fwdi_client::ForwardClient::new(cfg).map_err(|e| OperatorError::Config(e.to_string()))
 }
 
 async fn patch_status(
@@ -603,6 +529,10 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fwdi_deployments_operator::connection::{
+        validate_https_endpoint, validate_projected_token_path,
+    };
+    use std::path::PathBuf;
 
     #[test]
     fn projected_token_path_allows_only_dedicated_fwdi_mount() {

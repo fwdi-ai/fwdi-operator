@@ -1,0 +1,185 @@
+name: Weekly Live TEST Keyless OIDC Handshake Proof
+
+on:
+  schedule:
+    - cron: "45 7 * * 1"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Execution mode: auto (live if FWDI_TEST_OIDC_CLIENT_ID is configured, else safe dry-run + TEST discovery + kind teardown), live, or dry-run"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - live
+          - dry-run
+      namespace:
+        description: "Isolated smoke namespace (default: fwdi-oidc-smoke)"
+        required: false
+        default: "fwdi-oidc-smoke"
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: fwdi-operator-live-test-oidc-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  live-test-oidc-proof:
+    name: Keyless TEST OIDC Handshake & Teardown Proof
+    if: github.repository == 'fwdi-ai/fwdi-operator'
+    environment: operator-live-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
+
+      - name: Resolve execution mode (strictly keyless; zero static client secrets)
+        id: mode
+        env:
+          INPUT_MODE: ${{ inputs.mode || 'auto' }}
+          INPUT_NAMESPACE: ${{ inputs.namespace || 'fwdi-oidc-smoke' }}
+          FWDI_TEST_OIDC_CLIENT_ID: ${{ vars.FWDI_TEST_OIDC_CLIENT_ID }}
+          FWDI_TEST_ORG_ID: ${{ vars.FWDI_TEST_ORG_ID }}
+        run: |
+          set -euo pipefail
+          ns="${INPUT_NAMESPACE:-fwdi-oidc-smoke}"
+          case "$INPUT_MODE" in
+            dry-run)
+              effective="dry-run"
+              ;;
+            live)
+              if [[ -z "${FWDI_TEST_OIDC_CLIENT_ID}" ]]; then
+                echo "ERROR: mode=live requires non-secret environment variable vars.FWDI_TEST_OIDC_CLIENT_ID (federated OIDC svc_* account) in environment 'operator-live-test'." >&2
+                exit 1
+              fi
+              effective="live"
+              ;;
+            auto)
+              if [[ -n "${FWDI_TEST_OIDC_CLIENT_ID}" ]]; then
+                effective="live"
+              else
+                effective="dry-run-with-probes"
+              fi
+              ;;
+            *)
+              echo "ERROR: Unsupported mode '${INPUT_MODE}'" >&2
+              exit 1
+              ;;
+          esac
+          echo "effective_mode=${effective}" >> "$GITHUB_OUTPUT"
+          echo "namespace=${ns}" >> "$GITHUB_OUTPUT"
+          echo "Resolved mode=${effective}, namespace=${ns}"
+
+      - name: Verify script syntax, offline dry-run, fail-closed PROD refusal & chart hygiene
+        env:
+          SMOKE_NAMESPACE: ${{ steps.mode.outputs.namespace }}
+        run: |
+          set -euo pipefail
+          bash -n scripts/verify-live-test-oidc.sh
+          bash scripts/verify-live-test-oidc.sh --dry-run --namespace "$SMOKE_NAMESPACE"
+          if bash scripts/verify-live-test-oidc.sh --dry-run \
+            --auth-url https://auth.fwdi.ai \
+            --grid-url https://bff.fwdi.ai >/dev/null 2>&1; then
+            echo "ERROR: Expected fail-closed refusal for PROD URLs" >&2
+            exit 1
+          fi
+          bash scripts/scan-chart-leaks.sh
+
+      - name: Create ephemeral kind cluster for isolated ForwardConnection CR & teardown proof
+        if: steps.mode.outputs.effective_mode != 'dry-run'
+        uses: helm/kind-action@a1b0e391336a6ee6713a0583f8c6240d70863de3 # v1.12.0
+        with:
+          cluster_name: fwdi-oidc-smoke
+
+      - name: Run keyless TEST OIDC handshake proof against https://auth.test.fwdi.ai & https://bff.test.fwdi.ai
+        if: steps.mode.outputs.effective_mode != 'dry-run'
+        env:
+          EFFECTIVE_MODE: ${{ steps.mode.outputs.effective_mode }}
+          SMOKE_NAMESPACE: ${{ steps.mode.outputs.namespace }}
+          FWDI_TEST_OIDC_CLIENT_ID: ${{ vars.FWDI_TEST_OIDC_CLIENT_ID }}
+          FWDI_TEST_ORG_ID: ${{ vars.FWDI_TEST_ORG_ID }}
+        run: |
+          set -euo pipefail
+          if [[ "$EFFECTIVE_MODE" == "live" ]]; then
+            args=(
+              --auth-url "https://auth.test.fwdi.ai"
+              --grid-url "https://bff.test.fwdi.ai"
+              --client-id "$FWDI_TEST_OIDC_CLIENT_ID"
+              --namespace "$SMOKE_NAMESPACE"
+              --install-crd
+              --use-github-oidc
+            )
+            if [[ -n "${FWDI_TEST_ORG_ID}" ]]; then
+              args+=(--org-id "$FWDI_TEST_ORG_ID")
+            fi
+            bash scripts/verify-live-test-oidc.sh "${args[@]}"
+          else
+            bash scripts/verify-live-test-oidc.sh \
+              --dry-run \
+              --probe-endpoints \
+              --with-k8s \
+              --install-crd \
+              --auth-url "https://auth.test.fwdi.ai" \
+              --grid-url "https://bff.test.fwdi.ai" \
+              --namespace "$SMOKE_NAMESPACE"
+          fi
+
+      - name: Verify clean Kubernetes teardown (zero leftover CRs, smoke namespace, or paid deployments)
+        if: always() && steps.mode.outcome == 'success' && steps.mode.outputs.effective_mode != 'dry-run'
+        env:
+          SMOKE_NAMESPACE: ${{ steps.mode.outputs.namespace }}
+        run: |
+          set -euo pipefail
+          if ! kubectl cluster-info >/dev/null 2>&1; then
+            echo "Ephemeral kind cluster not created; nothing to verify."
+            exit 0
+          fi
+          if kubectl get namespace "$SMOKE_NAMESPACE" >/dev/null 2>&1; then
+            echo "ERROR: Smoke namespace '${SMOKE_NAMESPACE}' still exists after script teardown!" >&2
+            kubectl get all,forwardconnections,modeldeployments -n "$SMOKE_NAMESPACE" || true
+            exit 1
+          fi
+          if kubectl get crd forwardconnections.forward.fwdi.ai >/dev/null 2>&1; then
+            leftover_conn="$(kubectl get forwardconnections -A -o json | jq '[.items[] | select(.metadata.namespace == env.SMOKE_NAMESPACE)] | length')"
+            if [[ "$leftover_conn" -ne 0 ]]; then
+              echo "ERROR: Found ${leftover_conn} leftover ForwardConnection CR(s) in '${SMOKE_NAMESPACE}'." >&2
+              exit 1
+            fi
+          fi
+          if kubectl get crd modeldeployments.forward.fwdi.ai >/dev/null 2>&1; then
+            dep_count="$(kubectl get modeldeployments -A -o json | jq '.items | length')"
+            if [[ "$dep_count" -ne 0 ]]; then
+              echo "ERROR: Expected 0 ModelDeployment CRs (zero paid GPU deployments), found ${dep_count}." >&2
+              exit 1
+            fi
+          fi
+          echo "[ok] Verified clean teardown: namespace '${SMOKE_NAMESPACE}' deleted, 0 leftover ForwardConnections, 0 ModelDeployments."
+
+      - name: Publish workflow summary
+        if: always()
+        env:
+          EFFECTIVE_MODE: ${{ steps.mode.outputs.effective_mode }}
+          SMOKE_NAMESPACE: ${{ steps.mode.outputs.namespace }}
+        run: |
+          {
+            echo "## Live TEST Keyless OIDC Handshake Proof"
+            echo ""
+            echo "- **Mode:** \`${EFFECTIVE_MODE}\`"
+            echo "- **Auth URL (TEST-only):** \`https://auth.test.fwdi.ai\`"
+            echo "- **Grid URL (TEST-only):** \`https://bff.test.fwdi.ai\`"
+            echo "- **Isolated Smoke Namespace:** \`${SMOKE_NAMESPACE}\`"
+            echo "- **Static Client Secrets Used:** \`0\` (keyless federated OIDC only)"
+            if [[ "${EFFECTIVE_MODE}" == "dry-run-with-probes" ]]; then
+              echo ""
+              echo "> **Note:** \`vars.FWDI_TEST_OIDC_CLIENT_ID\` is not set in environment \`operator-live-test\`. Executed offline schema validation, fail-closed PROD URL refusal, live TEST discovery + Grid \`/health\` probes, and real \`kind\` CR apply + teardown. Configure \`vars.FWDI_TEST_OIDC_CLIENT_ID\` with a federated GitHub OIDC service account (\`svc_*\`) to activate full RFC 8693 token exchange on weekly runs."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
